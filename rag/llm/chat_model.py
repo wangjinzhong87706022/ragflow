@@ -241,6 +241,12 @@ class Base(ABC):
         self.base_delay = kwargs.get("retry_interval", float(os.environ.get("LLM_BASE_DELAY", 2.0)))
         self.max_rounds = kwargs.get("max_rounds", 5)
         self.is_tools = False
+        # When True, the first tool-calling round upgrades tool_choice from "auto"
+        # to "required" (see async_chat_streamly_with_tools) so that lazy
+        # tool-capable models still run retrieval instead of answering from their
+        # own knowledge and losing all retrieval-backed citations. Later rounds
+        # always fall back to "auto".
+        self.force_first_tool = False
         self.tools = []
         self.toolcall_sessions = {}
         # Token usage split (prompt/completion/total) of the most recent chat call.
@@ -605,13 +611,18 @@ class Base(ABC):
 
         for attempt in range(self.max_retries + 1):
             history = deepcopy(hist)
+            # First-round policy: when force_first_tool is set, demand a tool call
+            # up front ("required"); if the provider rejects that, later attempts
+            # fall back to "auto".
+            round0_choice = "required" if self.force_first_tool else "auto"
             try:
                 for _round in range(self.max_rounds + 1):
                     reasoning_start = False
+                    tool_choice = round0_choice if _round == 0 else "auto"
                     logging.info(f"[Tool loop] Deciding what to do next (step {_round + 1}); available tools: {', '.join(t['function']['name'] for t in tools)}")
 
                     response = await self.async_client.chat.completions.create(
-                        model=self.model_name, messages=history, stream=True, tools=tools, tool_choice="auto", **gen_conf, **extra_request_kwargs
+                        model=self.model_name, messages=history, stream=True, tools=tools, tool_choice=tool_choice, **gen_conf, **extra_request_kwargs
                     )
 
                     final_tool_calls = {}
@@ -747,6 +758,12 @@ class Base(ABC):
                 return
 
             except Exception as e:
+                # Some providers (e.g. older llama.cpp servers) reject
+                # tool_choice="required"; degrade to "auto" for the next attempt
+                # instead of failing the whole call.
+                if round0_choice == "required":
+                    logging.warning("tool_choice='required' rejected by provider, falling back to 'auto'")
+                    round0_choice = "auto"
                 e = await self._exceptions_async(e, attempt)
                 if e:
                     logging.error(f"async_chat_streamly failed: {e}")
@@ -1844,6 +1861,8 @@ class LiteLLMBase(ABC):
         self.base_delay = kwargs.get("retry_interval", float(os.environ.get("LLM_BASE_DELAY", 2.0)))
         self.max_rounds = kwargs.get("max_rounds", 5)
         self.is_tools = False
+        # See Base.force_first_tool: force a tool call on the first round.
+        self.force_first_tool = False
         self.tools = []
         self.toolcall_sessions = {}
         # Token usage split (prompt/completion/total) of the most recent chat call.
@@ -2320,13 +2339,18 @@ class LiteLLMBase(ABC):
 
         for attempt in range(self.max_retries + 1):
             history = deepcopy(hist)
+            # First-round policy: when force_first_tool is set, demand a tool call
+            # up front ("required"); if the provider rejects that, later attempts
+            # fall back to "auto".
+            round0_choice = "required" if self.force_first_tool else "auto"
             try:
                 for _round in range(self.max_rounds + 1):
                     reasoning_start = False
                     reasoning_content = ""
+                    tool_choice = round0_choice if _round == 0 else "auto"
                     logging.info(f"[Tool loop] Deciding what to do next (step {_round + 1}); available tools: {', '.join(t['function']['name'] for t in tools)}")
 
-                    completion_args = self._construct_completion_args(history=history, stream=True, tools=True, **gen_conf)
+                    completion_args = self._construct_completion_args(history=history, stream=True, tools=True, tool_choice=tool_choice, **gen_conf)
                     # Request authoritative usage on the final streaming chunk.
                     completion_args.setdefault("stream_options", {})["include_usage"] = True
                     response = await litellm.acompletion(
@@ -2487,6 +2511,11 @@ class LiteLLMBase(ABC):
                 return
 
             except Exception as e:
+                # Some providers reject tool_choice="required"; degrade to
+                # "auto" for the next attempt instead of failing the call.
+                if round0_choice == "required":
+                    logging.warning("tool_choice='required' rejected by provider, falling back to 'auto'")
+                    round0_choice = "auto"
                 e = await self._exceptions_async(e, attempt)
                 if e:
                     yield e
@@ -2525,7 +2554,10 @@ class LiteLLMBase(ABC):
             completion_args.update(
                 {
                     "tools": self.tools,
-                    "tool_choice": "auto",
+                    # Callers (the tool-calling loops) may pass an explicit
+                    # tool_choice (e.g. "required" for a forced first round);
+                    # default to "auto".
+                    "tool_choice": completion_args.get("tool_choice", "auto"),
                 }
             )
         if self.provider in FACTORY_DEFAULT_BASE_URL:

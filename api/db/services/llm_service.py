@@ -150,8 +150,13 @@ class LLMBundle(LLM4Tenant):
         return False
 
     def bind_tools(self, toolcall_session, tools):
+        # Set when tool binding was requested but the model lacks tool support;
+        # lets callers surface the failure instead of discovering it from a
+        # citation-free answer.
+        self.bind_error = None
         if not self.is_tools:
-            logging.warning("Model does not support tool call, but you have assigned one or more tools to it!")
+            self.bind_error = "Model does not support tool call, but you have assigned one or more tools to it!"
+            logging.warning(self.bind_error)
             return
         self.mdl.bind_tools(toolcall_session, tools)
 

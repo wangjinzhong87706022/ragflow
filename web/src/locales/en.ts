@@ -1008,6 +1008,8 @@ This auto-tagging feature enhances retrieval by adding another layer of domain-s
     },
     chat: {
       chatSupport: 'Chat Support',
+      retrievalSkipped:
+        'This answer was not backed by knowledge base retrieval (the model did not call the search tool), so no citations are available. Try a more specific question, or check the model tool-call capability in Model Management.',
       replyInstantly: 'We typically reply instantly',
       typeYourMessage: 'Type your message...',
       messagePlaceholder: 'Type your message here...',

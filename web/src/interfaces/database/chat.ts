@@ -217,6 +217,10 @@ export interface IMessage extends Message {
   id: string;
   reference?: IReference; // the latest news has reference
   conversationId?: string; // To distinguish which conversation the message belongs to
+  // Agentic-search observability (set on the final chunk by rag_agent):
+  tool_called?: boolean; // whether the model actually invoked a retrieval tool
+  retrieved_chunks?: number; // how many chunks retrieval produced
+  bind_error?: string; // set when the model lacks tool support entirely
 }
 
 export interface IClientConversation extends IConversation {

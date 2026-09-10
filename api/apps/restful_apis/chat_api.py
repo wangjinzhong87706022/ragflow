@@ -359,7 +359,47 @@ async def _normalize_model_pair(req, tenant_id, name_field, id_field, model_type
     return None
 
 
-# def _validate_prompt_config(prompt_config):
+async def _validate_reasoning_tool_capability(req, current_chat, tenant_id, model_type):
+    """Reject saving a chat whose thinking mode can never retrieve.
+
+    When the chat binds knowledge bases and thinking mode (agentic search) is
+    on, the LLM must call the `rag` tool to search. A model without function
+    call support can never do that, so every answer would come back without
+    citations. Catch that misconfiguration at save time instead of letting the
+    user discover it from citation-free answers.
+    """
+    prompt_config = deepcopy(current_chat.get("prompt_config", {})) if current_chat else {}
+    prompt_config.update(req.get("prompt_config") or {})
+    reasoning = prompt_config.get("reasoning", 0)
+    reasoning_on = bool(reasoning) and str(reasoning).strip() != "0"
+    if not reasoning_on:
+        return None
+
+    kb_ids = req.get("kb_ids", (current_chat or {}).get("kb_ids"))
+    if not kb_ids:
+        return None
+
+    model_id = req.get("tenant_llm_id") or req.get("llm_id") or (current_chat or {}).get("tenant_llm_id")
+    if not model_id:
+        return None
+    try:
+        model_config = await thread_pool_exec(get_model_config_by_id, tenant_id, model_type, model_id)
+    except LookupError:
+        # Model existence/validity is already enforced by _normalize_model_pair.
+        return None
+    if not model_config.get("is_tools", False):
+        name = model_config.get("llm_name", model_id)
+        return (
+            f"Model `{name}` does not support function call (tool use). "
+            "Thinking mode requires the model to call the `rag` tool to search the knowledge base; "
+            "with this model every answer will lack citations. "
+            "Disable thinking mode for this chat or choose a tool-capable model."
+        )
+    return None
+
+
+async def _validate_reasoning_tool_capability_for_req(req, current_chat, tenant_id):
+    return await _validate_reasoning_tool_capability(req, current_chat, tenant_id, _llm_model_type(req.get("llm_setting")))
 #     for parameter in prompt_config.get("parameters", []):
 #         if parameter.get("optional"):
 #             continue
@@ -442,6 +482,9 @@ async def create():
         if err:
             return get_data_error_result(message=err)
         err = await _normalize_model_pair(req, current_user.id, "rerank_id", "tenant_rerank_id", "rerank")
+        if err:
+            return get_data_error_result(message=err)
+        err = await _validate_reasoning_tool_capability(req, None, current_user.id, _llm_model_type(req.get("llm_setting")))
         if err:
             return get_data_error_result(message=err)
 
@@ -627,6 +670,9 @@ async def update_chat(chat_id):
         err = await _normalize_model_pair(req, current_user.id, "rerank_id", "tenant_rerank_id", "rerank")
         if err:
             return get_data_error_result(message=err)
+        err = await _validate_reasoning_tool_capability(req, current_chat, current_user.id, _llm_model_type(effective_llm_setting))
+        if err:
+            return get_data_error_result(message=err)
 
         if "prompt_config" in req:
             if not isinstance(req["prompt_config"], dict):
@@ -713,6 +759,9 @@ async def patch_chat(chat_id):
         if err:
             return get_data_error_result(message=err)
         err = await _normalize_model_pair(req, current_user.id, "rerank_id", "tenant_rerank_id", "rerank")
+        if err:
+            return get_data_error_result(message=err)
+        err = await _validate_reasoning_tool_capability(req, current_chat, current_user.id, _llm_model_type(effective_llm_setting))
         if err:
             return get_data_error_result(message=err)
 

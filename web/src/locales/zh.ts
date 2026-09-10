@@ -910,6 +910,8 @@ NER：使用 spaCy NER 和基于规则的关键词提取来抽取 Entities 和 R
     },
     chat: {
       chatSupport: '聊天支持',
+      retrievalSkipped:
+        '本次回答未经知识库检索（模型未发起工具调用），因此没有引用来源。可尝试更具体的问法，或在模型管理中检查模型的工具调用能力。',
       replyInstantly: '我们通常会即时回复',
       typeYourMessage: '输入您的消息...',
       messagePlaceholder: '请输入消息...',

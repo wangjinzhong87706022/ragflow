@@ -323,15 +323,18 @@ class RAGTools:
             else ""
         )
         return (
-            "You are a smart agent. For any question that needs "
-            "evidence from the knowledge bases or the web, call the `rag` tool "
-            "with a self-contained question — it runs the full search-and-answer "
-            "pipeline and returns a cited answer.\n"
+            "You are a smart agent. You have NO source of user documents other "
+            "than the `rag` tool — your own knowledge is not a substitute for it.\n"
+            "Before answering ANY user question you MUST first call the `rag` "
+            "tool with a self-contained question, including vague or "
+            "conversational questions like 'do you know about X?' — it runs the "
+            "full search-and-answer pipeline and returns a cited answer. Never "
+            "answer from your own knowledge when a knowledge base is attached.\n"
             "After the `rag` tool returns, do not call `rag` again for the same "
             "user question. Use the returned cited answer as the final answer "
             "unless the user explicitly asks a new question.\n"
             f"{summarize_line}"
-            "Do not invent facts and do not fabricate document IDs."
+            "Do not invent facts, citations, or document IDs."
         )
 
     # ------------------------------------------------------------------ #

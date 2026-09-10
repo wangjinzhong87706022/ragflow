@@ -2116,6 +2116,14 @@ async def rag_agent(dialog, messages, stream=True, **kwargs):
     # small models mangle or drop, so the client receives nothing.
     if getattr(chat_mdl, "mdl", None) is not None:
         chat_mdl.mdl.terminal_tools = {"rag"}
+    # Force the first tool-calling round so tool-capable-but-lazy models always
+    # run retrieval; otherwise a vague question ("do you know ...?") may be
+    # answered from the model's own knowledge with no citations at all. Only
+    # when binding succeeded and there is a knowledge base to search — with no
+    # KBs the forced call would just burn a round.
+    if dialog.kb_ids and chat_mdl.is_tools and getattr(chat_mdl, "mdl", None) is not None:
+        chat_mdl.mdl.force_first_tool = True
+    bind_error = getattr(chat_mdl, "bind_error", None)
     if stream:
         # Surface the outer model's reasoning, agent progress logs, and the
         # final-answer model's reasoning as one continuous think block. The
@@ -2257,6 +2265,14 @@ async def rag_agent(dialog, messages, stream=True, **kwargs):
         final["final"] = True
         final["answer"] = ""
         final["audio_binary"] = None
+        # Observability: let the client know whether the agentic loop actually
+        # ran a tool call and how many chunks retrieval produced. A
+        # tool_called=false answer has no retrieval backing, so the UI can
+        # warn that citations are missing and why.
+        final["tool_called"] = outer_tool_started
+        final["retrieved_chunks"] = len(rag_tools.kbinfos.get("chunks", []))
+        if bind_error:
+            final["bind_error"] = bind_error
         yield final
     else:
         if model_type == "chat":

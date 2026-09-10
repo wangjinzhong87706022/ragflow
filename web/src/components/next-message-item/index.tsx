@@ -33,6 +33,7 @@ import {
 } from 'react';
 
 import { IRegenerateMessage, IRemoveMessageById } from '@/hooks/logic-hooks';
+import { useTranslate } from '@/hooks/common-hooks';
 import { INodeEvent, MessageEventType } from '@/hooks/use-send-message';
 import { cn } from '@/lib/utils';
 import { AgentChatContext } from '@/pages/agent/context';
@@ -99,6 +100,7 @@ function MessageItem({
   nickname,
 }: IProps) {
   const { theme } = useTheme();
+  const t = useTranslate('chat');
   const isAssistant = item.role === MessageType.Assistant;
   const isUser = item.role === MessageType.User;
   const [showThinking, setShowThinking] = useState(false);
@@ -115,6 +117,18 @@ function MessageItem({
 
     return Object.values(docs);
   }, [reference?.doc_aggs]);
+
+  // Warn when an assistant answer has no retrieval backing: the model never
+  // called the search tool (or tool binding failed outright), so citations and
+  // reference images are legitimately absent rather than a rendering bug.
+  const retrievalWarning = useMemo(() => {
+    if (!isAssistant) return undefined;
+    if (item.bind_error) return item.bind_error;
+    if (item.tool_called === false) {
+      return t('retrievalSkipped');
+    }
+    return undefined;
+  }, [isAssistant, item.bind_error, item.tool_called, t]);
 
   const documentDownloadInfos = useMemo(
     () => item.downloads ?? [],
@@ -302,6 +316,16 @@ function MessageItem({
               )}
 
             {renderContent()}
+
+            {isAssistant && retrievalWarning && !loading && (
+              <div
+                className="flex items-start gap-2 rounded-md border border-yellow-500/40 bg-yellow-500/10 px-3 py-2 text-xs text-yellow-700 dark:text-yellow-400"
+                role="alert"
+              >
+                <span>⚠️</span>
+                <span>{retrievalWarning}</span>
+              </div>
+            )}
 
             {isAssistant && (
               <ReferenceImageList
