@@ -36,6 +36,7 @@ export const formSchema = z
         auto_keywords: z.number().optional(),
         auto_questions: z.number().optional(),
         html4excel: z.boolean(),
+        table_vision_enhance: z.boolean().optional(),
         tag_kb_ids: z.array(z.string()).nullish(),
         topn_tags: z.number().optional(),
         image_table_context_window: z.number().optional(),

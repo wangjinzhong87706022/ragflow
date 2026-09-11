@@ -36,6 +36,7 @@ export interface IDocumentInfo {
 export interface IParserConfig {
   delimiter?: string;
   html4excel?: boolean;
+  table_vision_enhance?: boolean;
   layout_recognize?: string;
   pages?: any[];
   chunk_token_num?: number;

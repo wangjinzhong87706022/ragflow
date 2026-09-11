@@ -104,6 +104,116 @@ func fakePrompt(language string) (string, error) {
 	return "describe the figure in " + language, nil
 }
 
+// capturedPrompts extracts the text prompt from each captured VLM message.
+func capturedPrompts(messages []modelModule.Message) []string {
+	var out []string
+	for _, msg := range messages {
+		if parts, ok := msg.Content.([]interface{}); ok && len(parts) > 0 {
+			if p, ok := parts[0].(map[string]any); ok {
+				if s, ok := p["text"].(string); ok && s != "" {
+					out = append(out, s)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func TestVisionEnhancement_TableTranscriptionReplacesWhenEnabled(t *testing.T) {
+	invoker := &visionEnhanceCaptureInvoker{}
+	swapVisionGlobals(t, fakeResolver, invoker.invoke, fakePrompt)
+	origTablePrompt := tableVisionPromptBuilder
+	t.Cleanup(func() { tableVisionPromptBuilder = origTablePrompt })
+	tableVisionPromptBuilder = func(language string) (string, error) {
+		return "transcribe the table in " + language, nil
+	}
+
+	dispatched := parserDispatchResult{
+		OutputFormat: "json",
+		DocType:      "pdf",
+		JSON: []map[string]any{
+			{"text": "garbage TSR text", "image": "dGFibGUtaW1hZ2U=", "doc_type_kwd": "table"},
+			{"text": "caption", "image": "aGVsbG8taW1hZ2U=", "doc_type_kwd": "image"},
+		},
+	}
+
+	res, handled, err := maybeDispatchVisionEnhancement(
+		t.Context(),
+		dao.DB,
+		utility.FileTypePDF,
+		dispatched,
+		map[string]any{"tenant_id": "t1", "lang": "Chinese", "table_vision_enhance": true},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !handled {
+		t.Fatal("handled = false, want true")
+	}
+	// Table text is REPLACED by the VLM transcription, not appended.
+	if got, _ := res.JSON[0]["text"].(string); got != "a diagram of a pipeline" {
+		t.Errorf("table text = %q, want VLM transcription replacing TSR text", got)
+	}
+	// Image items keep the append behavior.
+	if got, _ := res.JSON[1]["text"].(string); got != "caption\na diagram of a pipeline" {
+		t.Errorf("image text = %q, want 'caption\\na diagram of a pipeline'", got)
+	}
+	// The table prompt reached the VLM for the table item, the figure prompt for the image item.
+	prompts := capturedPrompts(invoker.captured)
+	sawTable, sawFigure := false, false
+	for _, p := range prompts {
+		if p == "transcribe the table in Chinese" {
+			sawTable = true
+		}
+		if p == "describe the figure in Chinese" {
+			sawFigure = true
+		}
+	}
+	if !sawTable {
+		t.Errorf("table prompt not seen; prompts=%v", prompts)
+	}
+	if !sawFigure {
+		t.Errorf("figure prompt not seen; prompts=%v", prompts)
+	}
+}
+
+func TestVisionEnhancement_TableFlagFromSetup(t *testing.T) {
+	invoker := &visionEnhanceCaptureInvoker{}
+	swapVisionGlobals(t, fakeResolver, invoker.invoke, fakePrompt)
+	origTablePrompt := tableVisionPromptBuilder
+	t.Cleanup(func() { tableVisionPromptBuilder = origTablePrompt })
+	tableVisionPromptBuilder = func(language string) (string, error) {
+		return "transcribe the table in " + language, nil
+	}
+
+	dispatched := parserDispatchResult{
+		OutputFormat: "json",
+		DocType:      "pdf",
+		JSON: []map[string]any{
+			{"text": "garbage TSR text", "image": "dGFibGUtaW1hZ2U=", "doc_type_kwd": "table"},
+		},
+	}
+
+	res, handled, err := maybeDispatchVisionEnhancement(
+		t.Context(),
+		dao.DB,
+		utility.FileTypePDF,
+		dispatched,
+		map[string]any{"tenant_id": "t1", "lang": "Chinese"},
+		map[string]schema.ParserSetup{"pdf": {"table_vision_enhance": true}},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !handled {
+		t.Fatal("handled = false, want true")
+	}
+	if got, _ := res.JSON[0]["text"].(string); got != "a diagram of a pipeline" {
+		t.Errorf("table text = %q, want VLM transcription replacing TSR text", got)
+	}
+}
+
 func TestVisionEnhancement_EnhancesJSONImagesAndTables(t *testing.T) {
 	testCases := []struct {
 		name     string

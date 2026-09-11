@@ -74,6 +74,7 @@ export default function DatasetSettings() {
         auto_keywords: 0,
         auto_questions: 0,
         html4excel: false,
+        table_vision_enhance: false,
         topn_tags: 3,
         image_table_context_window: 0,
         overlapped_percent: 0,

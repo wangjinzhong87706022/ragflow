@@ -92,6 +92,7 @@ def _load_figure_parser(monkeypatch):
         "rag.prompts.generator",
         vision_llm_figure_describe_prompt=Mock(return_value="prompt"),
         vision_llm_figure_describe_prompt_with_context=Mock(return_value="prompt"),
+        vision_llm_table_describe_prompt=Mock(return_value="prompt"),
     )
     _module(
         monkeypatch,
@@ -297,3 +298,211 @@ def test_figure_wrappers_pass_dataset_language_to_model_and_parser(
     )
     assert module.VisionFigureParser.call_args.kwargs["lang"] == expected_language
     parser_instance.assert_called_once()
+
+
+@pytest.mark.p1
+def test_vision_figure_parser_uses_prompt_override(monkeypatch):
+    module, FakeImage = _load_figure_parser(monkeypatch)
+    chunk = Mock(return_value="description")
+    module.picture_vision_llm_chunk = chunk
+    default_prompt = Mock(return_value="figure prompt")
+    module.vision_llm_figure_describe_prompt = default_prompt
+
+    parser = module.VisionFigureParser(
+        vision_model=object(),
+        figures_data=[(FakeImage(), ["caption"])],
+        lang="English",
+        prompt="table prompt",
+    )
+
+    parser(callback=lambda *_args, **_kwargs: None)
+
+    assert chunk.call_args.kwargs["prompt"] == "table prompt"
+    default_prompt.assert_not_called()
+
+
+@pytest.mark.p1
+def test_pdf_wrapper_skips_tables_when_table_vision_disabled(monkeypatch):
+    module, FakeImage = _load_figure_parser(monkeypatch)
+    module.get_tenant_default_model_by_type = Mock(return_value={"llm_name": "vision-model"})
+    module.LLMBundle = Mock(return_value=object())
+    module.picture_vision_llm_chunk = Mock(return_value="description")
+
+    html = "<table><tr><td>水土流失</td></tr></table>"
+    tbls = [
+        ((FakeImage(), html), [(0, 0, 10, 10, 1)]),
+        ((FakeImage(), ["caption"]), [(0, 0, 10, 10, 1)]),
+    ]
+
+    out = module.vision_figure_parser_pdf_wrapper(
+        tbls=tbls,
+        sections=[],
+        callback=lambda *_args, **_kwargs: None,
+        tenant_id="tenant-id",
+        lang="Chinese",
+        parser_config={"image_context_size": 0},
+    )
+
+    # Table payload is untouched; only the figure item is enhanced by the vision model.
+    assert any(isinstance(item[0][1], str) and item[0][1] == html for item in out)
+    assert any(isinstance(item[0][1], str) and item[0][1].endswith("caption") for item in out)
+    assert module.vision_llm_table_describe_prompt.call_count == 0
+
+
+@pytest.mark.p1
+def test_pdf_wrapper_replaces_table_payload_with_vision_output_when_enabled(monkeypatch):
+    module, FakeImage = _load_figure_parser(monkeypatch)
+    module.get_tenant_default_model_by_type = Mock(return_value={"llm_name": "vision-model"})
+    module.LLMBundle = Mock(return_value=object())
+    table_prompt = Mock(return_value="table prompt")
+    module.vision_llm_table_describe_prompt = table_prompt
+    vision_output = "| 分区 | 面积 |\n| --- | --- |\n| A区 | 12 |"
+    module.picture_vision_llm_chunk = Mock(return_value=vision_output)
+
+    table_img = FakeImage()
+    figure_img = FakeImage()
+    html = "<table><tr><td>水士流失</td></tr></table>"
+    tbls = [
+        ((table_img, html), [(0, 0, 10, 10, 1)]),
+        ((figure_img, ["caption"]), [(0, 0, 10, 10, 1)]),
+    ]
+
+    out = module.vision_figure_parser_pdf_wrapper(
+        tbls=tbls,
+        sections=[],
+        callback=lambda *_args, **_kwargs: None,
+        tenant_id="tenant-id",
+        lang="Chinese",
+        parser_config={"table_vision_enhance": True, "image_context_size": 0},
+    )
+
+    table_items = [item for item in out if item[0][0] is table_img]
+    figure_items = [item for item in out if item[0][0] is figure_img]
+    assert len(table_items) == 1
+    assert table_items[0][0][1] == vision_output
+    assert any(isinstance(item[0][1], str) and item[0][1].endswith("caption") for item in figure_items)
+    table_prompt.assert_called_once_with(language="Chinese")
+
+
+@pytest.mark.p1
+def test_pdf_wrapper_keeps_tsr_output_when_vision_returns_empty(monkeypatch):
+    module, FakeImage = _load_figure_parser(monkeypatch)
+    module.get_tenant_default_model_by_type = Mock(return_value={"llm_name": "vision-model"})
+    module.LLMBundle = Mock(return_value=object())
+    module.picture_vision_llm_chunk = Mock(return_value="")
+
+    table_img = FakeImage()
+    html = "<table><tr><td>水土流失</td></tr></table>"
+    tbls = [((table_img, html), [(0, 0, 10, 10, 1)])]
+
+    out = module.vision_figure_parser_pdf_wrapper(
+        tbls=tbls,
+        sections=[],
+        callback=lambda *_args, **_kwargs: None,
+        tenant_id="tenant-id",
+        lang="Chinese",
+        parser_config={"table_vision_enhance": "true"},
+    )
+
+    assert len(out) == 1
+    assert out[0][0][1] == html
+
+
+@pytest.mark.p1
+def test_pdf_wrapper_reads_table_vision_flag_from_ext(monkeypatch):
+    module, FakeImage = _load_figure_parser(monkeypatch)
+    module.get_tenant_default_model_by_type = Mock(return_value={"llm_name": "vision-model"})
+    module.LLMBundle = Mock(return_value=object())
+    vision_output = "| 分区 | 面积 |\n| --- | --- |"
+    module.picture_vision_llm_chunk = Mock(return_value=vision_output)
+
+    table_img = FakeImage()
+    html = "<table><tr><td>水士流失</td></tr></table>"
+    tbls = [((table_img, html), [(0, 0, 10, 10, 1)])]
+
+    out = module.vision_figure_parser_pdf_wrapper(
+        tbls=tbls,
+        sections=[],
+        callback=lambda *_args, **_kwargs: None,
+        tenant_id="tenant-id",
+        lang="Chinese",
+        # Dataset-level API keeps unknown keys nested under parser_config.ext.
+        parser_config={"ext": {"table_vision_enhance": True}, "image_context_size": 0},
+    )
+
+    assert len(out) == 1
+    assert out[0][0][1] == vision_output
+
+
+@pytest.mark.p1
+def test_looks_like_vision_table_detects_figure_table_marker(monkeypatch):
+    module, _ = _load_figure_parser(monkeypatch)
+    assert module._looks_like_vision_table("- Visual Type: 表格\n- Title: 表 D.0.18") is True
+    assert module._looks_like_vision_table("- Visual Type: table") is True
+    assert module._looks_like_vision_table("- Visual Type: Chart") is False
+    assert module._looks_like_vision_table("| 分区 | 面积 |") is False
+    assert module._looks_like_vision_table("") is False
+    assert module._looks_like_vision_table(None) is False
+
+
+@pytest.mark.p1
+def test_pdf_wrapper_retranscribes_figure_tables_with_markdown(monkeypatch):
+    module, FakeImage = _load_figure_parser(monkeypatch)
+    module.get_tenant_default_model_by_type = Mock(return_value={"llm_name": "vision-model"})
+    module.LLMBundle = Mock(return_value=object())
+    table_md = "| 分区 | 面积 |\n| --- | --- |"
+    figure_output = "- Visual Type: 表格\n- Title: 表 D.0.18 水土保持措施投资汇总表"
+    markdown_output = "| 省 | 措施 | 投资/万元 |\n| --- | --- | --- |\n| A | 梯田 | 100 |"
+    # Call order in the wrapper: table pass -> figure pass -> re-transcription pass.
+    module.picture_vision_llm_chunk = Mock(side_effect=[table_md, figure_output, markdown_output])
+
+    table_img = FakeImage()
+    figure_img = FakeImage()
+    tbls = [
+        ((table_img, "<table><tr><td>水士流失</td></tr></table>"), [(0, 0, 10, 10, 1)]),
+        ((figure_img, ["caption"]), [(0, 0, 10, 10, 1)]),
+    ]
+
+    out = module.vision_figure_parser_pdf_wrapper(
+        tbls=tbls,
+        sections=[],
+        callback=lambda *_args, **_kwargs: None,
+        tenant_id="tenant-id",
+        lang="Chinese",
+        parser_config={"table_vision_enhance": True, "image_context_size": 0},
+    )
+
+    # The figure crop identified as a table is re-transcribed into a Markdown table.
+    figure_items = [item for item in out if item[0][0] is figure_img]
+    assert len(figure_items) == 1
+    assert figure_items[0][0][1] == markdown_output
+    assert "- Visual Type" not in figure_items[0][0][1]
+    # The TSR table item keeps its table-pass markdown (not re-transcribed).
+    table_items = [item for item in out if item[0][0] is table_img]
+    assert len(table_items) == 1
+    assert table_items[0][0][1] == table_md
+
+
+@pytest.mark.p1
+def test_pdf_wrapper_keeps_figure_description_when_retranscribe_empty(monkeypatch):
+    module, FakeImage = _load_figure_parser(monkeypatch)
+    module.get_tenant_default_model_by_type = Mock(return_value={"llm_name": "vision-model"})
+    module.LLMBundle = Mock(return_value=object())
+    figure_output = "- Visual Type: 表格\n- Title: 表 D.0.5"
+    # No table pass (flag off): figure pass -> re-transcription returns empty.
+    module.picture_vision_llm_chunk = Mock(side_effect=[figure_output, ""])
+
+    figure_img = FakeImage()
+    tbls = [((figure_img, ["caption"]), [(0, 0, 10, 10, 1)])]
+
+    out = module.vision_figure_parser_pdf_wrapper(
+        tbls=tbls,
+        sections=[],
+        callback=lambda *_args, **_kwargs: None,
+        tenant_id="tenant-id",
+        lang="Chinese",
+        parser_config={"image_context_size": 0},
+    )
+
+    assert len(out) == 1
+    assert "- Visual Type: 表格" in out[0][0][1]

@@ -45,11 +45,13 @@ import (
 
 var (
 	figureVisionPromptBuilder func(language string) (string, error) = buildFigureVisionPrompt
+	tableVisionPromptBuilder  func(language string) (string, error) = buildTableVisionPrompt
 	visionChatInvoker                                               = defaultVisionChatInvoker
 )
 
 const (
 	figureVisionPromptFile           = "vision_llm_figure_describe_prompt.md"
+	tableVisionPromptFile            = "vision_llm_table_describe_prompt.md"
 	visionEnhancementConcurrency int = 10
 	// visionChatTimeout bounds a single VLM call so a hung endpoint cannot
 	// occupy one of the concurrency slots indefinitely. Python wraps the
@@ -183,7 +185,8 @@ func maybeDispatchVisionEnhancement(
 
 	// 1. Collect target items (images/tables with non-empty image data).
 	type target struct {
-		idx int
+		idx     int
+		isTable bool
 	}
 	var targets []target
 	for i, item := range dispatched.JSON {
@@ -195,7 +198,7 @@ func maybeDispatchVisionEnhancement(
 		if img == "" {
 			continue
 		}
-		targets = append(targets, target{idx: i})
+		targets = append(targets, target{idx: i, isTable: kd == "table"})
 	}
 	if len(targets) == 0 {
 		return dispatched, false, nil
@@ -231,6 +234,26 @@ func maybeDispatchVisionEnhancement(
 		//nolint:nilerr // Vision enhancement is best-effort.
 		return dispatched, false, nil
 	}
+	// Optional table transcription mode (parser_config["table_vision_enhance"]):
+	// transcribe table crops with the table-specific markdown prompt and REPLACE
+	// the OCR/TSR text, mirroring the Python deepdoc/parser/figure_parser.py
+	// wrapper. Figures (and tables without the flag) keep the figure prompt and
+	// the append behavior. The flag may arrive in the runtime inputs or in the
+	// per-family parser setup.
+	enhanceTables := getBoolOr(inputs, "table_vision_enhance", false)
+	if !enhanceTables {
+		if setup, ok := setups[family]; ok {
+			enhanceTables = getBoolOr(setup, "table_vision_enhance", false)
+		}
+	}
+	tablePrompt := ""
+	if enhanceTables {
+		if tp, terr := tableVisionPromptBuilder(language); terr == nil {
+			tablePrompt = tp
+		} else {
+			slog.Warn("vision enhancement: table prompt unavailable, tables keep the figure prompt", "err", terr)
+		}
+	}
 
 	// 3. Concurrently invoke VLM — acquire semaphore before launching goroutine
 	// so live goroutine count is bounded by visionEnhancementConcurrency.
@@ -262,7 +285,11 @@ dispatch:
 					"item", itemIdx)
 				return
 			}
-			messages := buildVisionMessages(prompt, img)
+			itemPrompt := prompt
+			if tg.isTable && tablePrompt != "" {
+				itemPrompt = tablePrompt
+			}
+			messages := buildVisionMessages(itemPrompt, img)
 			if len(messages) == 0 {
 				return
 			}
@@ -279,10 +306,17 @@ dispatch:
 	}
 
 	// 4. Append descriptions to item text (single newline \n, matching Python).
+	//    In table transcription mode (table_vision_enhance) the VLM markdown
+	//    REPLACES the OCR/TSR text instead of being appended.
 	modified := false
 	for slot, tg := range targets {
 		desc := strings.TrimSpace(descriptions[slot])
 		if desc == "" {
+			continue
+		}
+		if tg.isTable && enhanceTables {
+			dispatched.JSON[tg.idx]["text"] = desc
+			modified = true
 			continue
 		}
 		existing, _ := dispatched.JSON[tg.idx]["text"].(string)
@@ -303,6 +337,36 @@ func buildFigureVisionPrompt(language string) (string, error) {
 		return "", err
 	}
 	return renderFigureVisionLanguage(template, language), nil
+}
+
+func buildTableVisionPrompt(language string) (string, error) {
+	template, err := loadFigureVisionPromptFile(tableVisionPromptFile)
+	if err != nil {
+		return "", err
+	}
+	return renderFigureVisionLanguage(template, language), nil
+}
+
+// getBoolOr reads a boolean flag that may arrive as bool, string
+// ("true"/"1"/"yes") or a JSON-decoded number (float64), matching how
+// parser_config values reach the parser inputs/setups maps.
+func getBoolOr(m map[string]any, key string, def bool) bool {
+	v, ok := m[key]
+	if !ok {
+		return def
+	}
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		lower := strings.ToLower(strings.TrimSpace(t))
+		return lower == "true" || lower == "1" || lower == "yes"
+	case float64:
+		return t != 0
+	case int:
+		return t != 0
+	}
+	return def
 }
 
 func loadFigureVisionPromptFile(filename string) (string, error) {

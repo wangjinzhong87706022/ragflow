@@ -17,6 +17,7 @@ import {
   GlobalIndexModelItem,
   ImageContextWindow,
   OverlappedPercent,
+  TableVisionEnhanceFormField,
 } from './common-item';
 import { FormLayout } from '@/constants/form';
 import { Separator } from '@/components/ui/separator';
@@ -40,6 +41,7 @@ export function NaiveConfiguration() {
         <ChildrenDelimiterForm />
         <ImageContextWindow />
         <ExcelToHtmlFormField></ExcelToHtmlFormField>
+        <TableVisionEnhanceFormField />
       </ConfigurationFormContainer>
       <ConfigurationFormContainer>
         <Separator />

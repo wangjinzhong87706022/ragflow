@@ -589,6 +589,9 @@ export default {
       imageTableContextWindow: '图像与表格上下文窗口',
       imageTableContextWindowTip:
         '抓取图像与表格上下方的 N 个 token，为该 Chunk 提供更丰富的背景上下文。',
+      tableVisionEnhance: '使用视觉模型增强表格识别',
+      tableVisionEnhanceTip:
+        '将表格图片交由视觉模型转录为 Markdown 表格，并替换 OCR/TSR 输出。可显著提升密集或低质量扫描表格的识别准确率；每个表格会消耗视觉模型 token。',
       autoMetadata: '自动元数据',
       mineruOptions: 'MinerU 选项',
       mineruParseMethod: '解析方法',

@@ -651,6 +651,9 @@ Example: A 1 KB message with 1024-dim embedding uses ~9 KB. The 5 MB default lim
       imageTableContextWindow: 'Image & table context window',
       imageTableContextWindowTip:
         'Captures N tokens of text above and below the image & table to provide richer background context.',
+      tableVisionEnhance: 'Enhance tables with vision model',
+      tableVisionEnhanceTip:
+        'Transcribe table images with the vision model and replace OCR/TSR output with a Markdown table. Improves accuracy for dense or low-quality scanned tables; consumes vision model tokens for each table.',
       autoMetadata: 'Auto metadata',
       mineruOptions: 'MinerU options',
       mineruParseMethod: 'Parse method',

@@ -15,6 +15,7 @@
 #
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
+import re
 
 from PIL import Image
 
@@ -23,7 +24,11 @@ from api.db.services.llm_service import LLMBundle
 from api.db.joint_services.tenant_model_service import get_tenant_default_model_by_type
 from common.connection_utils import timeout
 from rag.app.picture import vision_llm_chunk as picture_vision_llm_chunk
-from rag.prompts.generator import vision_llm_figure_describe_prompt, vision_llm_figure_describe_prompt_with_context
+from rag.prompts.generator import (
+    vision_llm_figure_describe_prompt,
+    vision_llm_figure_describe_prompt_with_context,
+    vision_llm_table_describe_prompt,
+)
 from rag.nlp import append_context2table_image4pdf
 from rag.utils.lazy_image import ensure_pil_image, open_image_for_processing, is_image_like
 
@@ -114,6 +119,46 @@ def vision_figure_parser_figure_xlsx_wrapper(images, callback=None, lang="Englis
     return tbls
 
 
+def _looks_like_vision_table(text):
+    """Detect the figure prompt's structured output that identifies the image as a table
+    (MODE 1: ``- Visual Type: 表格``), which should be re-transcribed as a Markdown table."""
+    return bool(re.search(r"- Visual Type:\s*(表格|table)", text or "", re.IGNORECASE))
+
+
+def _retranscribe_vision_tables(items, vision_model, lang, callback, kwargs):
+    """Re-transcribe figure crops whose vision description identifies them as tables,
+    replacing the structured figure output with a unified Markdown table. Items whose
+    re-transcription fails or returns empty keep their original description."""
+    entries = [(idx, item) for idx, item in enumerate(items) if _looks_like_vision_table(item[0][1])]
+    if not entries:
+        return items, 0
+    table_data = []
+    for _, entry in entries:
+        (img, _), *rest = entry
+        table_data.append(((img, [""]), rest[0]) if rest else (img, [""]))
+    try:
+        vision_parser = VisionFigureParser(
+            vision_model=vision_model,
+            figures_data=table_data,
+            lang=lang,
+            prompt=vision_llm_table_describe_prompt(language=lang),
+            **kwargs,
+        )
+        boosted = vision_parser(callback=callback)
+    except Exception:
+        return items, 0
+    new_items = list(items)
+    replaced = 0
+    for (idx, entry), boosted_item in zip(entries, boosted):
+        if not boosted_item:
+            continue
+        (img, vlm_text), *_ = boosted_item
+        if isinstance(vlm_text, str) and vlm_text.strip():
+            new_items[idx] = ((img, vlm_text), entry[1]) if len(entry) == 2 else ((img, vlm_text),)
+            replaced += 1
+    return new_items, replaced
+
+
 def vision_figure_parser_pdf_wrapper(tbls, callback=None, lang="English", **kwargs):
     lang = _normalize_vision_language(lang)
     if not tbls:
@@ -132,6 +177,9 @@ def vision_figure_parser_pdf_wrapper(tbls, callback=None, lang="English", **kwar
         def is_figure_item(item):
             return is_image_like(item[0][0]) and isinstance(item[0][1], list)
 
+        def is_table_item(item):
+            return is_image_like(item[0][0]) and isinstance(item[0][1], str)
+
         figures_data = [item for item in tbls if is_figure_item(item)]
         figure_contexts = []
         if sections and figures_data and context_size > 0:
@@ -141,7 +189,54 @@ def vision_figure_parser_pdf_wrapper(tbls, callback=None, lang="English", **kwar
                 context_size,
                 return_context=True,
             )
+        # Optional vision enhancement for tables (parser_config["table_vision_enhance"]):
+        # transcribe each TSR table crop with the vision model and replace the OCR/TSR
+        # text with a markdown table. Runs before the figure pass so figure items still
+        # carry a list payload (is_table_item stays False for them); on any failure the
+        # original TSR output is kept.
+        # The flag may arrive at the top level (document-level API merges parser_config.ext
+        # into the top level) or nested under ext (dataset-level API keeps it nested).
+        table_vision_flag = parser_config.get("table_vision_enhance")
+        if table_vision_flag is None:
+            table_vision_flag = (parser_config.get("ext") or {}).get("table_vision_enhance")
+        enable_table_vision = str(table_vision_flag or "").lower() in ("1", "true", "yes")
+        table_entries = [item for item in tbls if is_table_item(item)] if enable_table_vision else []
+        table_data = []
+        for entry in table_entries:
+            (img, _), *rest = entry
+            table_data.append(((img, [""]), rest[0]) if rest else (img, [""]))
         try:
+            if table_data:
+                table_vision_parser = VisionFigureParser(
+                    vision_model=vision_model,
+                    figures_data=table_data,
+                    lang=lang,
+                    prompt=vision_llm_table_describe_prompt(language=lang),
+                    **kwargs,
+                )
+                boosted_tables = table_vision_parser(callback=callback)
+                replaced = 0
+                if boosted_tables:
+                    new_tbls = []
+                    table_iter = iter(boosted_tables)
+                    for item in tbls:
+                        if not is_table_item(item):
+                            new_tbls.append(item)
+                            continue
+                        try:
+                            (img, vlm_text), *_ = next(table_iter)
+                        except StopIteration:
+                            new_tbls.append(item)
+                            continue
+                        if isinstance(vlm_text, str) and vlm_text.strip():
+                            new_tbls.append(((img, vlm_text), item[1]) if len(item) == 2 else ((img, vlm_text),))
+                            replaced += 1
+                        else:
+                            new_tbls.append(item)
+                    tbls = new_tbls
+                if replaced:
+                    logging.info("Vision model transcribed %d table(s) with markdown output.", replaced)
+
             docx_vision_parser = VisionFigureParser(
                 vision_model=vision_model,
                 figures_data=figures_data,
@@ -153,6 +248,14 @@ def vision_figure_parser_pdf_wrapper(tbls, callback=None, lang="English", **kwar
             boosted_figures = docx_vision_parser(callback=callback)
             tbls = [item for item in tbls if not is_figure_item(item)]
             tbls.extend(boosted_figures)
+
+            # Re-transcribe figure crops the vision model identified as tables
+            # (output contains "- Visual Type: 表格") with the table prompt, so
+            # their output is a unified Markdown table instead of a structured
+            # figure description.
+            tbls, retranscribed = _retranscribe_vision_tables(tbls, vision_model, lang, callback, kwargs)
+            if retranscribed:
+                logging.info("Vision model re-transcribed %d table-like figure(s) with markdown output.", retranscribed)
         except Exception as e:
             callback(0.8, f"Visual model error: {e}. Skipping figure parsing enhancement.")
     return tbls
@@ -221,6 +324,7 @@ class VisionFigureParser:
         self.language = kwargs.get("lang") or "English"
         self.figure_contexts = kwargs.get("figure_contexts") or []
         self.context_size = max(0, int(kwargs.get("context_size", 0) or 0))
+        self.prompt = kwargs.get("prompt")
         self._extract_figures_info(figures_data)
         assert len(self.figures) == len(self.descriptions)
         assert not self.positions or (len(self.figures) == len(self.positions))
@@ -275,7 +379,9 @@ class VisionFigureParser:
             context_below = ""
             if figure_idx < len(self.figure_contexts):
                 context_above, context_below = self.figure_contexts[figure_idx]
-            if context_above or context_below:
+            if self.prompt:
+                prompt = self.prompt
+            elif context_above or context_below:
                 prompt = vision_llm_figure_describe_prompt_with_context(
                     context_above=context_above,
                     context_below=context_below,
