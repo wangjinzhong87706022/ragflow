@@ -35,7 +35,7 @@ from ._common import (
 
 # ----- REFINE concurrency control -----
 
-WIKI_REFINE_MAX_CONCURRENT = 20  # shared LLM pool size used by the Wiki runner
+WIKI_REFINE_MAX_CONCURRENT = 6  # shared LLM pool size used by the Wiki runner (MiniMax concurrency budget)
 
 
 # ----- constants ----
@@ -55,7 +55,7 @@ ENTITY_PAIRWISE_BLOCK_SIZE = 1024  # blockwise embedding matrix block size
 ENTITY_MATCH_KNN_CONCURRENT = 20
 CANONICAL_PERSIST_CONCURRENT = 20
 PAGE_ROUTER_KNN_CONCURRENT = 20
-WIKI_GROUP_LLM_MAX_CONCURRENT = 8
+WIKI_GROUP_LLM_MAX_CONCURRENT = 6
 WIKI_GROUP_LLM_CANDIDATE_SIZE = 24
 WIKI_ROUTE_LLM_BATCH_SIZE = 12
 

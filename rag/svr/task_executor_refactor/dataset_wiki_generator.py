@@ -83,17 +83,19 @@ WIKI_MAP_BATCH_CHUNKS = 64
 # The pool limits actual MAP LLM calls rather than the surrounding batch
 # tasks. This lets the next waiting batch start as soon as a model call
 # finishes, without waiting for the previous batch's ES persistence work.
-WIKI_MAP_LLM_POOL_SIZE = 20
+# 6: the MiniMax model used for wiki compilation has a limited concurrency
+# budget, so keep the MAP LLM pool at 6 at most.
+WIKI_MAP_LLM_POOL_SIZE = 6
 
 # Global MAP admission limit: active calls plus calls waiting in the pool.
-WIKI_MAP_MAX_PENDING = 25
+WIKI_MAP_MAX_PENDING = 8
 
-# Keep only a small number of outer batches buffered. With 20 workers this
-# bounds the in-memory MAP work to roughly 25 batches (20 active + 5 waiting).
+# Keep only a small number of outer batches buffered. With 6 workers this
+# bounds the in-memory MAP work to roughly 11 batches (6 active + 5 waiting).
 WIKI_MAP_QUEUE_SIZE = 5
 
 # REFINE pages are independent. Keep enough page workers to feed the shared
-# pool; the pool itself still caps actual LLM requests at 20.
+# pool; the pool itself still caps actual LLM requests at 6.
 WIKI_REFINE_WORKERS = WIKI_MAP_LLM_POOL_SIZE
 
 # Per-node cap on ``source_chunk_ids`` carried by the canvas graph blob.
