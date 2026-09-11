@@ -14,6 +14,7 @@
 #
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -248,8 +249,8 @@ class PaddleOCRParser(RAGFlowPdfParser):
     # Public methods
     def check_installation(self) -> tuple[bool, str]:
         """Check if the parser is properly installed and configured."""
-        if not self.access_token:
-            return False, "[PaddleOCR] Access token not configured"
+        if not self.base_url:
+            return False, "[PaddleOCR] Base URL not configured"
 
         return True, ""
 
@@ -436,7 +437,17 @@ class PaddleOCRParser(RAGFlowPdfParser):
         return payload
 
     def _send_request(self, data: bytes, config: PaddleOCRConfig, callback: Optional[Callable[[float, str], None]]) -> dict[str, Any]:
-        """Send request to PaddleOCR async Job API (submit → poll → fetch)."""
+        """Send request to PaddleOCR API.
+
+        Two endpoint styles are supported:
+        - Cloud (AI Studio) async Job API: ``<base>/api/v2/ocr/jobs`` (submit → poll → fetch).
+        - Self-hosted paddlex serving sync endpoint: ``<base>`` ending with
+          ``/layout-parsing``; a single POST returns the parsing result directly.
+        """
+        # Self-hosted sync endpoint: base_url already is the full endpoint URL.
+        if config.base_url.rstrip("/").endswith("/layout-parsing"):
+            return self._send_sync_request(data, config, callback)
+
         optional_payload = self._build_payload(data, self.file_type, config)
 
         # Prepare headers
@@ -573,6 +584,73 @@ class PaddleOCRParser(RAGFlowPdfParser):
             combined_result["ocrResults"].extend(ocr_results)
 
         return combined_result
+
+    def _send_sync_request(self, data: bytes, config: PaddleOCRConfig, callback: Optional[Callable[[float, str], None]]) -> dict[str, Any]:
+        """POST the file to a self-hosted paddlex ``layout-parsing`` endpoint.
+
+        The paddlex serving response is
+        ``{"errorCode": 0, "result": {"layoutParsingResults": [...]}}``; unwrap
+        ``result`` so downstream conversion code sees the same shape as the
+        cloud Job API's combined result.
+        """
+        headers: dict[str, str] = {"Client-Platform": "ragflow"}
+        if config.access_token:
+            headers["Authorization"] = f"Bearer {config.access_token}"
+
+        deadline = time.monotonic() + config.request_timeout
+        self.logger.info(f"[PaddleOCR] sync request to {config.base_url}")
+        if callback:
+            callback(0.1, "[PaddleOCR] sending sync request")
+
+        tmp_file = None
+        try:
+            tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+            tmp_file.write(data)
+            tmp_file.close()
+
+            # paddlex serving expects a JSON body: {"file": <base64>, "fileType": 0|1}
+            # (0=PDF, 1=image); multipart form-data is rejected with 422.
+            payload = {
+                "file": base64.b64encode(data).decode(),
+                "fileType": self.file_type,
+            }
+            optional_payload = self._build_payload(data, self.file_type, config)
+            if optional_payload:
+                payload["optionalPayload"] = optional_payload
+
+            resp = requests.post(
+                config.base_url,
+                json=payload,
+                headers=headers,
+                timeout=max(1, deadline - time.monotonic()),
+            )
+        except Exception as exc:
+            if callback:
+                callback(-1, f"[PaddleOCR] sync request failed: {exc}")
+            raise RuntimeError(f"[PaddleOCR] sync request failed: {exc}")
+        finally:
+            if tmp_file and os.path.exists(tmp_file.name):
+                os.unlink(tmp_file.name)
+
+        if resp.status_code != 200:
+            raise RuntimeError(f"[PaddleOCR] sync request failed: HTTP {resp.status_code} {resp.text[:200]}")
+
+        try:
+            resp_data = resp.json()
+        except ValueError as exc:
+            raise RuntimeError(f"[PaddleOCR] sync response is not JSON: {exc}")
+
+        if resp_data.get("errorCode", 0) != 0:
+            raise RuntimeError(f"[PaddleOCR] sync request error: {resp_data.get('errorMsg', resp_data)}")
+
+        if callback:
+            callback(0.8, "[PaddleOCR] sync result received")
+
+        result = resp_data.get("result") or {}
+        return {
+            "layoutParsingResults": result.get("layoutParsingResults", []),
+            "ocrResults": result.get("ocrResults", []),
+        }
 
     def _transfer_to_sections(self, result: dict[str, Any], algorithm: AlgorithmType, parse_method: str) -> list[SectionTuple]:
         """Convert API response to section tuples."""

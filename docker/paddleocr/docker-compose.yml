@@ -1,0 +1,82 @@
+# PaddleOCR-VL 完整 API 服务（RAGFlow 对接版）
+#
+# 镜像来自 PaddleOCR 官方文档（docs/version3.x/pipeline_usage/PaddleOCR-VL.md 第 4.1 节
+# Docker Compose 部署），约 8GB，拉取后落在 docker data-root（若已完成 data-root 迁移
+# 则落在 /home/docker-data）。模型缓存与输出目录固定在 /home，不占根分区。
+#
+# 启动：
+#   docker compose -f docker/paddleocr/docker-compose.yml up -d
+# 验证：
+#   curl http://localhost:8080/layout-parsing -X POST -H "Content-Type: application/json" -d '{}'
+# RAGFlow 侧（docker/.env）：
+#   PADDLEOCR_API_URL=http://172.17.0.1:8080/layout-parsing
+#   PADDLEOCR_ALGORITHM=PaddleOCR-VL-1.6
+#   （自部署免 token，无需 PADDLEOCR_ACCESS_TOKEN）
+
+services:
+  paddleocr-vlm-server:
+    image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-genai-vllm-server:latest-nvidia-gpu
+    container_name: paddleocr-vlm-server
+    # API 容器的 pipeline_config_vllm.yaml 通过 http://paddleocr-vlm-server:8080/v1 访问，
+    # 两个容器必须同网络且容器名一致
+    environment:
+      - PADDLE_PDX_MODEL_CACHE=/home/paddleocr/models
+    volumes:
+      - /home/paddleocr/vlm-models:/home/paddleocr/.paddlex
+      # 0.9B 模型 + 16K 上下文用 42% 显存（约 9.9GiB）即可；默认 0.5 会与
+      # 同卡的 bge-m3/reranker（已占约 12.4GiB）冲突导致 EngineCore 启动失败
+      - /home/paddleocr/vlm-config/vllm_config.yml:/home/paddleocr/vllm_config.yml:ro
+    shm_size: "4gb"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 900s
+    restart: unless-stopped
+    # 默认 CMD 未带 backend_config；显式传入以应用 42% 显存上限
+    command: /bin/bash -c "paddleocr genai_server --model_name PaddleOCR-VL-1.6-0.9B --host 0.0.0.0 --port 8080 --backend vllm --backend_config /home/paddleocr/vllm_config.yml"
+
+  paddleocr:
+    image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-vl:latest-nvidia-gpu
+    container_name: paddleocr-vl
+    # --network host 可避免双层 NAT；如需端口隔离改用 ports 映射
+    # 宿主机 8080 被 cadvisor 占用，映射到 8118
+    ports:
+      - "8118:8080"
+    environment:
+      # 模型从官方源下载后缓存在挂载目录，重启不重复下载
+      - PADDLE_PDX_MODEL_CACHE=/home/paddleocr/models
+    volumes:
+      # 模型缓存（首次启动下载 PaddleOCR-VL-1.6 + 版面分析模型，约 5-8GB）
+      - /home/paddleocr/models:/home/paddleocr/models
+      # 解析输出/临时文件
+      - /home/paddleocr/output:/home/paddleocr/output
+    # 完整 API 服务：使用镜像默认入口
+    # CMD=[paddlex --serve --pipeline /home/paddleocr/pipeline_config_vllm.yaml]
+    # （PaddlePaddle + vLLM 推理，暴露 layout-parsing 端点，
+    #   与 conf/models/paddleocr_local.json 的 url_suffix 对应）
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    # 显存预算：官方 FastDeploy 指南 0.9B 模型 8GB+；gpu-memory-utilization 0.7
+    # 约 17GB，为本机 bge-m3/reranker（已占 7.9GB）留足余量
+    shm_size: "4gb"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 300s
+    restart: unless-stopped
