@@ -71,6 +71,17 @@ services:
       # - ./nginx/nginx.conf:/etc/nginx/nginx.conf
       - ./service_conf.yaml.template:/ragflow/conf/service_conf.yaml.template
       - ./entrypoint.sh:/ragflow/entrypoint.sh
+      # 本地 patch 挂载：宿主仓库已提交的功能改动（git 606f2d7 / c515cad / 7e77769 / c961851），
+      # 镜像内是上游代码，重启/重建后 docker cp 的文件会丢失，用 volume 挂载保证始终生效。
+      # 新增 patch 文件时在 ./patches/ 下按容器内路径建同名文件（目录结构须与 /ragflow 一致）。
+      - ./patches/deepdoc/parser/figure_parser.py:/ragflow/deepdoc/parser/figure_parser.py:ro
+      - ./patches/rag/prompts/generator.py:/ragflow/rag/prompts/generator.py:ro
+      - ./patches/rag/prompts/vision_llm_table_describe_prompt.md:/ragflow/rag/prompts/vision_llm_table_describe_prompt.md:ro
+      - ./patches/api/db/services/dialog_service.py:/ragflow/api/db/services/dialog_service.py:ro
+      - ./patches/api/apps/restful_apis/chat_api.py:/ragflow/api/apps/restful_apis/chat_api.py:ro
+      - ./patches/api/db/services/llm_service.py:/ragflow/api/db/services/llm_service.py:ro
+      - ./patches/deepdoc/parser/paddleocr_parser.py:/ragflow/deepdoc/parser/paddleocr_parser.py:ro
+      - ./patches/api/db/services/tenant_model_instance_service.py:/ragflow/api/db/services/tenant_model_instance_service.py:ro
     env_file: .env
     networks:
       - ragflow
