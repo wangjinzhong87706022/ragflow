@@ -1,0 +1,65 @@
+# MinerU VLM 后端（vLLM server）+ mineru-api
+#
+# 镜像：mineru-vllm = vllm/vllm-openai:v0.21.0 + mineru-vl-utils（logits processor）
+# 模型：/home/mineru/models/MinerU2.5-2509-1.2B（modelscope 下载，~2.3GB）
+#
+# 启动：
+#   docker compose -f docker/mineru/docker-compose.yml up -d
+# 验证：
+#   curl http://localhost:30000/v1/models
+#   curl http://localhost:8886/openapi.json -o /dev/null -w '%{http_code}\n'
+# RAGFlow 侧 docker/.env：
+#   MINERU_APISERVER=http://172.17.0.1:8886
+#   MINERU_BACKEND=vlm-http-client
+#   MINERU_SERVER_URL=http://<宿主机对外IP>:30000
+#   MINERU_DELETE_OUTPUT=1
+
+services:
+  mineru-vllm:
+    image: mineru-vllm:latest
+    container_name: mineru-vllm
+    volumes:
+      - /home/mineru/models:/models:ro
+    shm_size: "4gb"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/v1/models || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 300s
+    restart: unless-stopped
+    ports:
+      - "30000:8000"  # 供 RAGFlow 容器经宿主机访问（MINERU_SERVER_URL）
+    command: >
+      --model /models/MinerU2.5-2509-1.2B
+      --served-model-name MinerU2.5-2509-1.2B
+      --host 0.0.0.0
+      --port 8000
+      --gpu-memory-utilization 0.45
+      --max-model-len 16384
+      --logits-processors mineru_vl_utils:MinerULogitsProcessor
+
+  mineru-api:
+    image: mineru-api:latest
+    container_name: mineru-api
+    depends_on:
+      - mineru-vllm
+    environment:
+      - MINERU_MODEL_SOURCE=local
+      - MINERU_VLM_SERVER=http://mineru-vllm:8000
+    ports:
+      - "8886:8886"
+    volumes:
+      - /home/mineru/models:/models:ro
+    restart: unless-stopped
+    entrypoint: [""]  # 基础镜像 ENTRYPOINT 是 `vllm serve`，必须覆盖
+    # --allow-public-http-client: 绑定 0.0.0.0 时 SSRF 防护默认禁用 vlm-http-client/server_url，
+    # RAGFlow 走 VLM 模式必须放开（仅限内网部署）
+    command: mineru-api --host 0.0.0.0 --port 8886 --allow-public-http-client
