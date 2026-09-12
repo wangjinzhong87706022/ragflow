@@ -26,7 +26,10 @@ class TenantModelInstanceService(CommonService):
     @DB.connection_context()
     def create_instance(cls, provider_id: str, instance_name: str, api_key: str, extra: str):
         unique_instance_name = duplicate_name(cls.query, name_field="instance_name", provider_id=provider_id, instance_name=instance_name)
-        return cls.insert(id=get_uuid(), provider_id=provider_id, instance_name=unique_instance_name, api_key=api_key, extra=extra)
+        cls.insert(id=get_uuid(), provider_id=provider_id, instance_name=unique_instance_name, api_key=api_key, extra=extra)
+        # insert() returns the peewee save() rowcount (int), not the model —
+        # re-fetch so callers always get the model object (see _ensure_ocr_provider_from_env).
+        return cls.get_by_provider_id_and_instance_name(provider_id, unique_instance_name)
 
     @classmethod
     @DB.connection_context()
