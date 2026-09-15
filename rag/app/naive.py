@@ -1153,10 +1153,13 @@ def chunk(filename, binary=None, from_page=0, to_page=MAXIMUM_PAGE_NUMBER, lang=
             return []
 
         if table_context_size or image_context_size:
+            # 该函数对表格与图片使用同一个上下文长度参数，取两者较大值，
+            # 避免「只配了 table_context_size 却传了 image_context_size(0)」导致回填整体失效。
+            media_context_size = max(table_context_size, image_context_size)
             tables = append_context2table_image4pdf(
                 sections,
                 tables,
-                image_context_size,
+                media_context_size,
                 section_page_offset=from_page if name == "mineru" else 0,
             )
 
