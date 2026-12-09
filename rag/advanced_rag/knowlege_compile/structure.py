@@ -73,9 +73,21 @@ _STRUCT_MERGE_LOCK_BLOCKING_TIMEOUT_S = 5
 class _RechunkedDocs(list):
     """Compiled structure rows plus the formal chunks created by rechunking."""
 
-    def __init__(self, docs=None, rechunked_chunks=None):
+    def __init__(
+        self,
+        docs=None,
+        rechunked_chunks=None,
+        failed=False,
+        failure_reason=None,
+        failed_batch_ids=None,
+    ):
         super().__init__(docs or [])
         self.rechunked_chunks = rechunked_chunks or []
+        # A failed batch contributes no rows, so the failure must travel with
+        # the result or the caller cannot tell it apart from an empty batch.
+        self.failed = bool(failed)
+        self.failure_reason = failure_reason
+        self.failed_batch_ids = list(failed_batch_ids or [])
 
 
 def _struct_merge_lock_key(kb_id: str, compilation_template_id: str | None) -> str:
@@ -872,7 +884,11 @@ async def _struct_process_batch(
             )
         except Exception as e:
             logging.exception(f"compile_structure_from_text: extraction failed for batch {batch_idx}: {e}")
-            return _RechunkedDocs()
+            return _RechunkedDocs(
+                failed=True,
+                failure_reason=f"extraction failed: {e}",
+                failed_batch_ids=[batch_idx],
+            )
 
         payloads = items + relations
         kinds = ["entity"] * len(items) + ["relation"] * len(relations)
@@ -887,11 +903,21 @@ async def _struct_process_batch(
             embeddings = await _struct_embed(embd_mdl, embed_inputs)
         except Exception as e:
             logging.exception(f"compile_structure_from_text: embedding failed for batch {batch_idx}: {e}")
-            return _RechunkedDocs(rechunked_chunks=formal_chunks)
+            return _RechunkedDocs(
+                rechunked_chunks=formal_chunks,
+                failed=True,
+                failure_reason=f"embedding failed: {e}",
+                failed_batch_ids=[batch_idx],
+            )
 
         if len(embeddings) != len(payloads):
             logging.error(f"compile_structure_from_text: embedding count mismatch ({len(embeddings)} vs {len(payloads)}) for batch {batch_idx}")
-            return _RechunkedDocs(rechunked_chunks=formal_chunks)
+            return _RechunkedDocs(
+                rechunked_chunks=formal_chunks,
+                failed=True,
+                failure_reason=f"embedding count mismatch ({len(embeddings)} vs {len(payloads)})",
+                failed_batch_ids=[batch_idx],
+            )
 
         docs = [
             _struct_to_doc_storage_doc(
@@ -921,6 +947,38 @@ async def _struct_process_batch(
     return await _run()
 
 
+def _struct_aggregate_batches(per_batch: list) -> _RechunkedDocs:
+    """Merge per-batch results and collect batch-level failures.
+
+    A failed batch contributes no rows but must stay visible: the caller
+    reports the failure instead of silently reporting success.  Failures
+    without a batch id (e.g. invalid parser config) are still failures.
+    """
+    out: list[dict] = []
+    formal_chunks: list[dict] = []
+    failed_batch_ids: list[int] = []
+    failure_reasons: list[str] = []
+    has_failure = False
+    for br in per_batch or []:
+        if br is None:
+            continue
+        out.extend(br)
+        formal_chunks.extend(getattr(br, "rechunked_chunks", []) or [])
+        if getattr(br, "failed", False):
+            has_failure = True
+            failed_batch_ids.extend(getattr(br, "failed_batch_ids", []) or [])
+            reason = getattr(br, "failure_reason", None)
+            if reason:
+                failure_reasons.append(str(reason))
+    return _RechunkedDocs(
+        out,
+        formal_chunks,
+        failed=has_failure,
+        failure_reason="; ".join(failure_reasons) or None,
+        failed_batch_ids=failed_batch_ids,
+    )
+
+
 async def compile_structure_from_text(
     chunks: list[dict],
     parser_config,
@@ -932,7 +990,7 @@ async def compile_structure_from_text(
     callback=None,
     max_workers: int = 10,
     compilation_template_id: str | None = None,
-) -> list[dict]:
+) -> _RechunkedDocs:
     """Extract list/set/hypergraph structures from text chunks and prepare ES docs.
 
     Each chunk is processed independently — cross-chunk merging of entities and
@@ -967,15 +1025,15 @@ async def compile_structure_from_text(
             parser_config = json.loads(parser_config)
         except Exception as e:
             logging.exception(f"compile_structure_from_text: invalid parser_config JSON: {e}")
-            return []
+            return _RechunkedDocs(failed=True, failure_reason=f"invalid parser_config JSON: {e}")
     if not isinstance(parser_config, dict):
         logging.error("compile_structure_from_text: parser_config must be a dict or JSON string")
-        return []
+        return _RechunkedDocs(failed=True, failure_reason="parser_config must be a dict or JSON string")
 
     autotype = _struct_infer_type(parser_config)
     if not _struct_supported_type(parser_config, autotype):
         logging.error(f"compile_structure_from_text: unsupported type '{autotype}'")
-        return []
+        return _RechunkedDocs(failed=True, failure_reason=f"unsupported type '{autotype}'")
 
     rechunk = bool(parser_config.get("rechunk"))
     node_prompt, edge_prompt = _struct_hypergraph_prompts(parser_config, language, rechunk=rechunk)
@@ -995,9 +1053,9 @@ async def compile_structure_from_text(
         prompt_overhead_tokens=prompt_overhead,
     )
     if not packed_batches:
-        return []
+        return _RechunkedDocs()
 
-    async def _process_one(batch: list[dict], bi: int, total: int) -> list[dict]:
+    async def _process_one(batch: list[dict], bi: int, total: int) -> _RechunkedDocs:
         # The engine's semaphore already bounds concurrency.
         return await _struct_process_batch(
             packed=batch,
@@ -1016,20 +1074,10 @@ async def compile_structure_from_text(
             compilation_template_kind=template_kind,
         )
 
-    def _flatten(per_batch: list) -> _RechunkedDocs:
-        out: list[dict] = []
-        formal_chunks: list[dict] = []
-        for br in per_batch or []:
-            if br is None:
-                continue
-            out.extend(br)
-            formal_chunks.extend(getattr(br, "rechunked_chunks", []))
-        return _RechunkedDocs(out, formal_chunks)
-
     return await _run_chunked_pipeline(
         packed_batches,
         process_batch=_process_one,
-        aggregate=_flatten,
+        aggregate=_struct_aggregate_batches,
         max_workers=max_workers,
         callback=callback,
         log_prefix="compile_structure",
@@ -1067,7 +1115,8 @@ Merge strategy:
 3. If one item has a null/missing value and the other has data, keep the data.
 4. For list fields, combine unique elements from both.
 5. Do not invent new information not present in the inputs.
-6. Return the result in the exact JSON format of the input items."""
+6. Return the result in the exact JSON format of the input items.
+7. When merging descriptions, keep every concrete fact present in either item: numbers together with their units and magnitudes, thresholds, dates and identifiers. Never replace a specific statement with a vague summary or an ellipsis. Rule 2 applies only to genuinely conflicting values; it never licenses dropping facts that appear in only one item."""
 
 MERGE_USER_PROMPT = """Item A (existing):\n{item_existing}\n\nItem B (incoming):\n{item_incoming}"""
 
@@ -1224,8 +1273,16 @@ def _struct_merge_exact_entity_payload(existing: dict, incoming: dict) -> dict |
             merged["type"] = preferred
             break
 
-    descriptions = [left.get("description") or "", right.get("description") or ""]
-    merged["description"] = max(descriptions, key=lambda value: len(str(value)))
+    # Deterministic merges preserve both descriptions instead of picking the
+    # longer one.  A shorter description may carry the only concrete fact
+    # (threshold, unit, date) that the longer one omitted.  This mirrors the
+    # evidence-preserving merge used upstream in v1.0.
+    left_desc = str(left.get("description") or "").strip()
+    right_desc = str(right.get("description") or "").strip()
+    if left_desc and right_desc and left_desc.casefold() != right_desc.casefold():
+        merged["description"] = f"{left_desc}\n{right_desc}"
+    else:
+        merged["description"] = left_desc or right_desc
     merged["source_chunk_ids"] = _struct_union_chunk_ids(left.get("source_chunk_ids"), right.get("source_chunk_ids"))
     return merged
 
@@ -1286,6 +1343,96 @@ def _struct_apply_merge_invariants(existing: dict, merged_payload: dict) -> dict
     for field in ("target", "tgt", "to"):
         if field in existing_payload:
             merged_payload[field] = existing_payload[field]
+    return merged_payload
+
+
+# Atomic factual tokens that must survive an LLM merge.  Units and magnitudes
+# are captured together with the number so "1.2 亿立方米" and "1.2 万立方米"
+# (or "100 年" and "100 天") are not mistaken for the same fact.  Deliberately
+# conservative: concrete values only, no prose.
+_STRUCT_FACT_TOKEN_RE = re.compile(
+    r"\d+(?:[.,]\d+)*\s*(?:亿|万|千|百)?\s*"
+    r"(?:立方米|平方公里|平方千米|平方米|千米|公里|厘米|毫米|米|公顷|亩|吨|千克|公斤|"
+    r"年|天|日|月|MPa|m/s|m3|mm|cm|km|kg|%|％|‰)?"
+    r"|[零一二三四五六七八九十百千万亿两]{1,6}[级类项条处座次天年月日时分秒米吨千克倍成度遇险]"
+    r"|(?<![A-Za-z0-9_])(?:[A-Z]{2,}|[A-Z][A-Za-z0-9]*_[A-Za-z0-9_]*)(?![A-Za-z0-9_])"
+)
+
+
+def _struct_fact_tokens(text: str) -> list[str]:
+    """Ordered, de-duplicated factual tokens found in a description."""
+    if not text:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for match in _STRUCT_FACT_TOKEN_RE.finditer(str(text)):
+        token = match.group(0).strip()
+        if token and token not in seen:
+            seen.add(token)
+            out.append(token)
+    return out
+
+
+def _struct_merge_descriptions_by_fact(*descriptions: str) -> str:
+    """Deterministically merge descriptions without dropping factual tokens.
+
+    The first candidate is the LLM-produced merged wording.  If it already
+    covers every fact found in the remaining candidates it is returned
+    untouched.  Otherwise each original that still carries a missing fact is
+    appended verbatim: preserving evidence takes precedence over prose
+    brevity, and provenance stays traceable via ``source_chunk_ids``.
+    """
+    candidates = [str(d).strip() for d in descriptions if d and str(d).strip()]
+    if not candidates:
+        return ""
+    covered = set(_struct_fact_tokens(candidates[0]))
+    out = candidates[0]
+    for desc in candidates[1:]:
+        tokens = _struct_fact_tokens(desc)
+        if any(token not in covered for token in tokens):
+            out = f"{out} {desc}"
+            covered.update(tokens)
+    return out
+
+
+def _struct_apply_description_integrity(
+    existing: dict,
+    incoming_docs: list[dict],
+    merged_payload: dict,
+) -> dict:
+    """Re-attach facts the LLM merge dropped from ``description``.
+
+    Mirrors ``_struct_apply_merge_invariants``: both are deterministic
+    post-merge guards that restore content the model was allowed to change.
+    ``incoming_docs`` must contain only rows judged duplicates — callers
+    filter out non-duplicate candidates before invoking this guard.
+    """
+    if not isinstance(merged_payload, dict):
+        return merged_payload
+    merged_desc = str(merged_payload.get("description") or "")
+    if not merged_desc:
+        return merged_payload
+
+    candidates: list[str] = []
+    for doc in [existing, *(incoming_docs or [])]:
+        try:
+            payload = json.loads((doc or {}).get("content_with_weight") or "{}")
+        except Exception:
+            continue
+        if isinstance(payload, dict):
+            desc = str(payload.get("description") or "").strip()
+            if desc:
+                candidates.append(desc)
+    if not candidates:
+        return merged_payload
+
+    restored = _struct_merge_descriptions_by_fact(merged_desc, *candidates)
+    if restored and restored != merged_desc:
+        logging.debug(
+            "merge: restored dropped facts into description (tokens=%s)",
+            sorted(set(_struct_fact_tokens(restored)) - set(_struct_fact_tokens(merged_desc))),
+        )
+        merged_payload["description"] = restored
     return merged_payload
 
 
@@ -1821,6 +1968,14 @@ async def _struct_doc_storage_dedup_batch(
             if candidate_merged is None:
                 continue
             candidate_merged = _struct_apply_merge_invariants(current_doc, candidate_merged)
+            # Only rows the LLM actually judged duplicates may contribute facts;
+            # the group merge can reclassify some candidates as separate.
+            separate_ids = {id(doc) for doc in separate}
+            candidate_merged = _struct_apply_description_integrity(
+                current_doc,
+                [doc for doc in candidate_docs if id(doc) not in separate_ids],
+                candidate_merged,
+            )
             if old_doc.get("knowledge_graph_kwd") == "entity":
                 old_name = _struct_entity_name(current_doc)
                 canonical_name = _struct_entity_name(candidate_merged) or old_name
@@ -2056,6 +2211,7 @@ async def _struct_local_dedup(
                     if alias and alias != canonical_name:
                         entity_aliases[alias] = canonical_name
             merged_payload = _struct_apply_merge_invariants(existing, merged_payload)
+            merged_payload = _struct_apply_description_integrity(existing, [incoming], merged_payload)
             merged_chunk_ids = _struct_union_chunk_ids(
                 existing.get("source_chunk_ids"),
                 incoming.get("source_chunk_ids"),

@@ -1130,7 +1130,7 @@ async def run_document_structure_compile(handler, embedding_model: LLMBundle) ->
         ):
             yield batch
 
-    await run_structure_compile_over_batches(
+    agg_infos = await run_structure_compile_over_batches(
         active_templates=non_tree_templates,
         chat_mdl_by_tid=chat_mdl_by_tid,
         embedding_model=embedding_model,
@@ -1144,6 +1144,19 @@ async def run_document_structure_compile(handler, embedding_model: LLMBundle) ->
         cancel_check=lambda: ctx.has_canceled_func(ctx.id),
         record=ctx.recording_context.record,
     )
+    failures: list[dict] = []
+    batches = 0
+    for tid, agg in (agg_infos or {}).items():
+        batches += int(agg.get("batches") or 0)
+        for failure in agg.get("failures") or []:
+            failures.append({"template_id": tid, **(failure or {})})
+    if not failures:
+        return None
+    return {
+        "batches": batches,
+        "failed_batches": len(failures),
+        "failures": failures,
+    }
 
 
 async def run_document_post_chunking_if_last(
@@ -1223,7 +1236,7 @@ async def run_document_post_chunking_if_last(
     if original_progress_cb is not None:
         ctx._progress_cb = cap_done_progress(original_progress_cb)
     try:
-        await asyncio.gather(
+        structure_summary, _ = await asyncio.gather(
             run_document_structure_compile(handler, embedding_model),
             _maybe_run_raptor(),
         )
@@ -1236,4 +1249,23 @@ async def run_document_post_chunking_if_last(
         abort_doc_chunking_counter(task_doc_id)
         ctx.progress_cb(-1, msg="Task has been canceled.")
         return False
+
+    failures = (structure_summary or {}).get("failures") or []
+    if failures:
+        total_batches = int((structure_summary or {}).get("batches") or 0)
+        detail = "; ".join(
+            f"{f.get('template_id')}#{f.get('batch_no')}: {f.get('reason')}"
+            for f in failures[:5]
+        )
+        msg = (
+            f"knowledge compilation failed for {len(failures)}/{total_batches} batch(es): "
+            f"{detail}"
+        )
+        if len(failures) >= total_batches:
+            # Nothing compiled successfully: the document must not report
+            # DONE.  Returning False makes the caller skip the final prog=1.0,
+            # which would otherwise recover -1 via task_service's prog>=1 rule.
+            ctx.progress_cb(-1, msg=msg)
+            return False
+        ctx.progress_cb(msg=msg)
     return True

@@ -61,6 +61,10 @@ def _real_or_stub(mod_name):
 _stub_only = [
     "common.settings",
     "common.exceptions",
+    # wiki.py imports this lazily; the real module imports tiktoken, which is
+    # not needed by any unit test here and may be absent in a minimal env.
+    "common.token_utils",
+    "xxhash",
     "rag.nlp.search",
     "rag.llm",
     "rag.llm.chat_model",
@@ -72,6 +76,18 @@ _stub_only = [
 for name in _stub_only:
     if name not in sys.modules:
         sys.modules[name] = types.ModuleType(name)
+
+# Attributes the wiki modules use from the stubbed modules.
+if not hasattr(sys.modules["common.token_utils"], "num_tokens_from_string"):
+    sys.modules["common.token_utils"].num_tokens_from_string = lambda text: len(text)
+if not hasattr(sys.modules["xxhash"], "xxh64"):
+
+    class _StubHash:
+        def hexdigest(self):
+            return "test-hash"
+
+    sys.modules["xxhash"].xxh64 = lambda value: _StubHash()
+
 
 # message_fit_in is imported by wiki_incremental at module level
 if not hasattr(sys.modules["rag.prompts.generator"], "message_fit_in"):
@@ -154,6 +170,10 @@ _common_mod.ensure_llm_bundle = lambda model: model
 _common_mod.knowledge_compile_gen_conf = lambda *a, **k: {}
 _common_mod.run_chunked_pipeline = MagicMock(return_value={})
 _common_mod.stable_row_id = lambda *a, **k: ""
+# wiki.py imports env_int from _common at module level; keep the real default
+# semantics without reading the process environment in unit tests.
+_common_mod.env_int = lambda name, default, **kwargs: default
+_common_mod.env_float = lambda name, default, **kwargs: default
 
 # ---- Test helper constants (same values as structure.py) ----
 sys.modules["rag.advanced_rag.knowlege_compile.structure"].CONCEPT_MIN_CLAIMS = 3

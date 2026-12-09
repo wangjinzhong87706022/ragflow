@@ -47,6 +47,7 @@ from rag.advanced_rag.knowlege_compile.structure import (
     LLMCallPool,
     MERGE_SCOPE_DATASET,
     MERGE_SCOPE_DOC,
+    _RechunkedDocs,
     compile_structure_from_text,
     cleanup_timeline_isolated_entities,
     merge_compiled_structures,
@@ -296,7 +297,7 @@ async def run_structure_compile_over_batches(
     in-memory list; each ``dict`` must expose ``id`` and text
     (``content_with_weight`` / ``text``).
 
-    Returns ``{template_id: {"inserted", "updated", "duplicates_dropped"}}``.
+    Returns ``{template_id: {"inserted", "updated", "duplicates_dropped", "batches", "failed_batches", "failures"}}``.
     Raises :class:`TaskCanceledException` when ``cancel_check`` trips.
     """
     from api.apps.restful_apis.chunk_api import _compilation_template_kind
@@ -317,7 +318,21 @@ async def run_structure_compile_over_batches(
     # compile_kwd(s) each template actually wrote, harvested from flush results
     # so a dataset-scope template can rebuild its dataset graph once at the end.
     compile_kwds_by_tid: dict[str, set[str]] = {tid: set() for tid, _ in active_templates}
-    agg_infos: dict[str, dict] = {tid: {"inserted": 0, "updated": 0, "duplicates_dropped": 0, "rechunked_chunks": []} for tid, _ in active_templates}
+    agg_infos: dict[str, dict] = {
+        tid: {
+            "inserted": 0,
+            "updated": 0,
+            "duplicates_dropped": 0,
+            "rechunked_chunks": [],
+            # Batch-level compilation failures stay in the per-template
+            # aggregate so the caller can report them without changing the
+            # ``{template_id: {...}}`` return contract.
+            "batches": 0,
+            "failed_batches": 0,
+            "failures": [],
+        }
+        for tid, _ in active_templates
+    }
     chunks_by_id: dict[str, str] = {}
     flush_sequence = 0
     flush_tasks: set[asyncio.Task[None]] = set()
@@ -398,7 +413,7 @@ async def run_structure_compile_over_batches(
 
     progress_cb(msg=f"Start document knowledge compilation ({total} template(s)) ...")
 
-    async def _compile_batch(batch_no: int, batch: list[dict], template_id: str, parser_cfg: dict) -> list[dict]:
+    async def _compile_batch(batch_no: int, batch: list[dict], template_id: str, parser_cfg: dict) -> _RechunkedDocs:
         context = f"{doc_id}:{template_id}:compile-batch-{batch_no}"
         progress_cb(msg=f"  compile batch {batch_no} ({len(batch)} chunks) for template ({template_ids_by_id[template_id]}/{total})")
         compile_chat_mdl = llm_pool.wrap(
@@ -407,7 +422,7 @@ async def run_structure_compile_over_batches(
             label=f"compile:{template_id}:batch-{batch_no}",
             context=context,
         )
-        return await compile_structure_from_text(
+        result = await compile_structure_from_text(
             batch,
             parser_cfg,
             compile_chat_mdl,
@@ -419,6 +434,23 @@ async def run_structure_compile_over_batches(
             max_workers=3,
             compilation_template_id=template_id,
         )
+        agg = agg_infos[template_id]
+        agg["batches"] = agg.get("batches", 0) + 1
+        if getattr(result, "failed", False):
+            agg["failed_batches"] = agg.get("failed_batches", 0) + 1
+            agg.setdefault("failures", []).append({
+                "batch_no": batch_no,
+                "reason": getattr(result, "failure_reason", "") or "unknown",
+                "batch_ids": list(getattr(result, "failed_batch_ids", []) or []),
+            })
+            failure = agg["failures"][-1]
+            progress_cb(
+                msg=(
+                    f"  [ERROR] compile batch {batch_no} for template "
+                    f"({template_ids_by_id[template_id]}/{total}) failed: {failure['reason']}"
+                )
+            )
+        return result
 
     async def _commit_result(batch_no: int, batch_len: int, template_id: str, docs: list[dict]) -> None:
         if docs:
