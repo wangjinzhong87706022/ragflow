@@ -1664,28 +1664,48 @@ func setDifference(left, right map[string]struct{}) []string {
 	return ids
 }
 
-// DeleteDocumentGraph deletes the structure graph of a single document.
+// DeleteDocumentGraph deletes the structure graph of a single document. It
+// covers both the current doc-scope entity/relation rows and the legacy
+// compiled_graph_kwd=graph blob written by the previous compiler generation.
 func (s *DatasetArtifactService) DeleteDocumentGraph(ctx context.Context, tenantID, datasetID, documentID string) (int, error) {
-	docEngine := engine.Get()
+	docEngine := s.compiledSearchEngine()
 	if docEngine == nil {
 		return 0, fmt.Errorf("document engine is not initialized")
 	}
-	filter := map[string]interface{}{
-		"doc_id":             []string{documentID},
-		"compiled_graph_kwd": []string{"graph"},
+	filters := []map[string]interface{}{
+		{
+			"doc_id":    []string{documentID},
+			"scope_kwd": []string{"doc"},
+			"type_kwd":  []string{"entity", "relation"},
+		},
+		{
+			"doc_id":              []string{documentID},
+			"scope_kwd":           []string{"doc"},
+			"knowledge_graph_kwd": []string{"entity", "relation"},
+		},
+		{
+			"doc_id":             []string{documentID},
+			"compiled_graph_kwd": []string{"graph"},
+		},
 	}
-	chunks, _, err := s.searchCompiled(ctx, tenantID, datasetID, filter, []string{"id"}, 0, 10000, nil)
-	if err != nil {
-		return 0, err
-	}
-	if len(chunks) == 0 {
-		return 0, nil
-	}
-	ids := make([]string, 0, len(chunks))
-	for _, c := range chunks {
-		if id, ok := c["id"].(string); ok {
+	seen := map[string]bool{}
+	ids := make([]string, 0)
+	for _, filter := range filters {
+		chunks, _, err := s.searchCompiled(ctx, tenantID, datasetID, filter, []string{"id"}, 0, 10000, nil)
+		if err != nil {
+			return 0, err
+		}
+		for _, c := range chunks {
+			id, _ := c["id"].(string)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
 			ids = append(ids, id)
 		}
+	}
+	if len(ids) == 0 {
+		return 0, nil
 	}
 	cond := map[string]interface{}{"id": ids, "kb_id": datasetID}
 	if _, err := docEngine.DeleteChunks(ctx, cond, wikiIndexName(tenantID), datasetID); err != nil {

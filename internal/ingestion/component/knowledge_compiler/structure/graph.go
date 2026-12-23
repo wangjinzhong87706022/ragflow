@@ -12,8 +12,8 @@ import (
 // surviving entity/relation payload rows (content_with_weight JSON).
 
 // graphEntity mirrors _struct_graph_entity: project an entity payload to the
-// graph-node shape (mention_count starts at 1; the row's filtered
-// source_chunk_ids column is authoritative for provenance).
+// graph-node shape (mention_count comes from the payload when present, else 1;
+// the row's filtered source_chunk_ids column is authoritative for provenance).
 func graphEntity(payload map[string]any, sourceChunkIDs []string) map[string]any {
 	name := entityName(payload)
 	if name == "" {
@@ -48,7 +48,7 @@ func graphEntity(payload map[string]any, sourceChunkIDs []string) map[string]any
 	}
 	entity := map[string]any{
 		"aliases":          aliases,
-		"mention_count":    1,
+		"mention_count":    mentionCountOf(payload),
 		"name":             name,
 		"source_chunk_ids": unionOrdered(sourceChunkIDs),
 		"type":             typ,

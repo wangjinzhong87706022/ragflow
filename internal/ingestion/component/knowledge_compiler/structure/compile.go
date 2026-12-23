@@ -217,6 +217,49 @@ func mentionCountOf(payload map[string]any) int {
 	return 1
 }
 
+// payloadConfidence marks a compiled row as "verified" when its name (or
+// relation endpoints) and description are supported by the batch source text.
+// Rows that only carry the model's assertion are "grounded": they remain
+// visible in the graph but are excluded from agentic multi-hop retrieval.
+func payloadConfidence(payload map[string]any, sourceText string) string {
+	if payload == nil || strings.TrimSpace(sourceText) == "" {
+		return "grounded"
+	}
+	source := strings.Join(strings.Fields(strings.ToLower(sourceText)), "")
+	coverage := func(text string) float64 {
+		norm := strings.Join(strings.Fields(strings.ToLower(text)), "")
+		if len(norm) < 2 {
+			return 0
+		}
+		grams := map[string]bool{}
+		for i := 0; i+2 <= len(norm); i++ {
+			grams[norm[i:i+2]] = true
+		}
+		hit := 0
+		for gram := range grams {
+			if strings.Contains(source, gram) {
+				hit++
+			}
+		}
+		return float64(hit) / float64(len(grams))
+	}
+	desc := strings.TrimSpace(stringOf(payload["description"]))
+	descOK := desc == "" || coverage(desc) >= 0.5
+	from := strings.TrimSpace(stringOf(payload["from"]))
+	to := strings.TrimSpace(stringOf(payload["to"]))
+	if from != "" && to != "" {
+		if coverage(from) >= 0.75 && coverage(to) >= 0.75 && descOK {
+			return "verified"
+		}
+		return "grounded"
+	}
+	name := entityName(payload)
+	if name != "" && coverage(name) >= 0.75 && descOK {
+		return "verified"
+	}
+	return "grounded"
+}
+
 // payloadJSON serialises a payload the way json.dumps(ensure_ascii=
 // False) does: Go's json.Marshal escapes <, > and & to < etc., which
 // would corrupt entity names containing those characters, so HTML escaping is
@@ -246,8 +289,26 @@ func parsePayload(content string) map[string]any {
 // payloadDescription(payload); content is the payload JSON (
 // content_with_weight); source_chunk_ids are the model's picks filtered to
 // the batch; the stable row id hashes (content, doc_id, template_id).
-func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, edges []map[string]any, batchIDs []string) ([]common.Product, error) {
+func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, edges []map[string]any, batchIDs []string, sourceText string) ([]common.Product, error) {
 	srcField, tgtField := RelationMemberFields(cfg.ParserConfig)
+	// Deterministic normalization runs before row construction so that both
+	// document-level products and the dataset-level merge see canonical names.
+	norm := loadNormalizationConfig(cfg.ParserConfig)
+	scoped := norm.docScopedNameMap(nodes, cfg.DocID)
+	nodes = norm.applyNodes(nodes, cfg.DocID)
+	edges = norm.applyEdges(edges, srcField, tgtField, scoped)
+
+	// A relation can only be written when both endpoints are entities
+	// extracted in this same batch. The extraction prompt already narrows the
+	// edge stage to known nodes, but the model can still hallucinate or rename
+	// endpoints; drop those rows here so no orphan relation ever becomes a doc
+	// row. Self-loops are dropped at the same gate.
+	entityKeys := make(map[string]struct{}, len(nodes))
+	for _, p := range nodes {
+		if name := strings.TrimSpace(entityName(p)); name != "" {
+			entityKeys[normalizeRelationEndpointKey(name)] = struct{}{}
+		}
+	}
 
 	type spec struct {
 		kind    string // "entity" | "relation"
@@ -258,7 +319,15 @@ func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, 
 		specs = append(specs, spec{kind: "entity", payload: p})
 	}
 	for _, p := range edges {
-		if isSelfLoopRelation(p, srcField, tgtField) {
+		from := relationEndpoint(p, srcField, sourceEndpointAliases...)
+		to := relationEndpoint(p, tgtField, targetEndpointAliases...)
+		if from == "" || to == "" || isSelfLoop(from, to) {
+			continue
+		}
+		if _, ok := entityKeys[normalizeRelationEndpointKey(from)]; !ok {
+			continue
+		}
+		if _, ok := entityKeys[normalizeRelationEndpointKey(to)]; !ok {
 			continue
 		}
 		specs = append(specs, spec{kind: "relation", payload: p})
@@ -281,6 +350,11 @@ func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, 
 
 	rows := make([]common.Product, 0, len(specs))
 	for i, s := range specs {
+		confidence := payloadConfidence(s.payload, sourceText)
+		if s.payload == nil {
+			s.payload = map[string]any{}
+		}
+		s.payload["confidence"] = confidence
 		content := payloadJSON(s.payload)
 		idParts := []string{content, cfg.DocID}
 		if cfg.TemplateID != "" {
@@ -292,6 +366,7 @@ func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, 
 			// mention_count carries the payload's own count when it
 			// carries one, else 1 (never a synthesized constant).
 			"mention_count": mentionCountOf(s.payload),
+			"confidence":    confidence,
 		}
 		if s.kind == "entity" {
 			if name := entityName(s.payload); name != "" {
@@ -330,10 +405,8 @@ func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, 
 	return rows, nil
 }
 
-func isSelfLoopRelation(payload map[string]any, sourceField, targetField string) bool {
-	from := relationEndpoint(payload, sourceField, sourceEndpointAliases...)
-	to := relationEndpoint(payload, targetField, targetEndpointAliases...)
-	return isSelfLoop(from, to)
+func normalizeRelationEndpointKey(value string) string {
+	return strings.ToLower(strings.Join(strings.Fields(value), " "))
 }
 
 func isSelfLoop(from, to string) bool {

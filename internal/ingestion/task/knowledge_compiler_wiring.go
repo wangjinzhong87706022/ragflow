@@ -19,7 +19,9 @@ package task
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -85,6 +87,7 @@ func init() {
 	kc.SetGroupResolver(newKnowledgeCompilerGroupResolver())
 	kc.SetTemplateResolver(newKnowledgeCompilerTemplateResolver())
 	knowledge_compile.SetWikiDirtyCompiler(compileDirtyWikiDocument)
+	knowledge_compile.SetGraphRecompiler(recompileDocumentGraph)
 	// The four version recorders are installed by the build that keeps dataset
 	// history. Without them the compile batches record nothing, and the batch
 	// flush returns before it reads a version, so a build that keeps no history
@@ -323,6 +326,38 @@ func findCompilerParams(value any) map[string]any {
 }
 
 func resolveWikiTemplateIDs(ctx context.Context, tenantID string, params map[string]any) ([]string, error) {
+	templates, err := loadConfiguredTemplates(ctx, tenantID, params)
+	if err != nil {
+		return nil, err
+	}
+	wikiIDs := make([]string, 0, len(templates))
+	for _, template := range templates {
+		if strings.EqualFold(templateEffectiveKind(template), "wiki") || strings.EqualFold(templateEffectiveKind(template), "wiki_page") {
+			wikiIDs = append(wikiIDs, template.ID)
+		}
+	}
+	return appcommon.DeduplicateTrimmed(wikiIDs), nil
+}
+
+func resolveGraphTemplates(ctx context.Context, tenantID string, params map[string]any) ([]entity.CompilationTemplate, error) {
+	templates, err := loadConfiguredTemplates(ctx, tenantID, params)
+	if err != nil {
+		return nil, err
+	}
+	graphs := make([]entity.CompilationTemplate, 0, len(templates))
+	for _, template := range templates {
+		variant, err := kc.KindToVariant(templateEffectiveKind(template))
+		if err != nil {
+			continue
+		}
+		if variant == kc.VariantStructure || variant == kc.VariantMindmap {
+			graphs = append(graphs, template)
+		}
+	}
+	return graphs, nil
+}
+
+func loadConfiguredTemplates(ctx context.Context, tenantID string, params map[string]any) ([]entity.CompilationTemplate, error) {
 	ids := make([]string, 0)
 	if templateID, ok := params["compilation_template_id"].(string); ok && strings.TrimSpace(templateID) != "" {
 		ids = append(ids, strings.TrimSpace(templateID))
@@ -345,36 +380,38 @@ func resolveWikiTemplateIDs(ctx context.Context, tenantID string, params map[str
 		Where("id IN ? AND status = ?", ids, string(entity.StatusValid)).Find(&templates).Error; err != nil {
 		return nil, err
 	}
-	wikiIDs := make([]string, 0, len(templates))
-	for _, template := range templates {
-		kind := template.Kind
-		if configured, ok := template.Config["kind"].(string); ok && strings.TrimSpace(configured) != "" {
-			kind = configured
-		}
-		if strings.EqualFold(strings.TrimSpace(kind), "wiki") || strings.EqualFold(strings.TrimSpace(kind), "wiki_page") {
-			wikiIDs = append(wikiIDs, template.ID)
-		}
+	return templates, nil
+}
+
+func templateEffectiveKind(template entity.CompilationTemplate) string {
+	kind := strings.TrimSpace(template.Kind)
+	if configured, ok := template.Config["kind"].(string); ok && strings.TrimSpace(configured) != "" {
+		kind = strings.TrimSpace(configured)
 	}
-	return appcommon.DeduplicateTrimmed(wikiIDs), nil
+	return kind
 }
 
 func loadActiveSourceChunks(ctx context.Context, request knowledge_compile.WikiDirtyRequest) ([]map[string]any, error) {
+	return loadDocumentSourceChunks(ctx, request.TenantID, request.DatasetID, request.DocumentID, "Wiki dirty compile")
+}
+
+func loadDocumentSourceChunks(ctx context.Context, tenantID, datasetID, documentID, label string) ([]map[string]any, error) {
 	docEngine := kcWiringDeps.Engine
 	if docEngine == nil {
-		return nil, fmt.Errorf("Wiki dirty compile: document engine is unavailable")
+		return nil, fmt.Errorf("%s: document engine is unavailable", label)
 	}
 	chunks := make([]map[string]any, 0)
 	for offset := 0; ; offset += 1000 {
 		result, err := docEngine.Search(ctx, &enginetypes.SearchRequest{
-			IndexNames: []string{fmt.Sprintf("ragflow_%s", request.TenantID)},
-			KbIDs:      []string{request.DatasetID},
+			IndexNames: []string{fmt.Sprintf("ragflow_%s", tenantID)},
+			KbIDs:      []string{datasetID},
 			Offset:     offset,
 			Limit:      1000,
 			SelectFields: []string{
 				"id", "doc_id", "docnm_kwd", "content_with_weight", "available_int", "compile_kwd",
 			},
 			Filter: map[string]any{
-				"doc_id":        []string{request.DocumentID},
+				"doc_id":        []string{documentID},
 				"available_int": 1,
 			},
 		})
@@ -397,6 +434,249 @@ func loadActiveSourceChunks(ctx context.Context, request knowledge_compile.WikiD
 		}
 	}
 	return chunks, nil
+}
+
+func recompileDocumentGraph(ctx context.Context, request knowledge_compile.GraphRecompileRequest) (*knowledge_compile.GraphRecompileResult, error) {
+	result := &knowledge_compile.GraphRecompileResult{
+		DocumentID: request.DocumentID,
+		Templates:  []string{},
+		Variants:   []string{},
+	}
+	if kcWiringDeps.DB == nil {
+		return nil, fmt.Errorf("Graph recompile: database is unavailable")
+	}
+	if kcWiringDeps.Engine == nil {
+		return nil, fmt.Errorf("Graph recompile: document engine is unavailable")
+	}
+	doc, err := dao.NewDocumentDAO().GetByID(ctx, kcWiringDeps.DB, request.DocumentID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("Graph recompile: document %s not found", request.DocumentID)
+		}
+		return nil, fmt.Errorf("Graph recompile: load document: %w", err)
+	}
+	if doc == nil {
+		return nil, fmt.Errorf("Graph recompile: document %s not found", request.DocumentID)
+	}
+	if doc.KbID != request.DatasetID {
+		return nil, fmt.Errorf("Graph recompile: document %s does not belong to dataset %s", request.DocumentID, request.DatasetID)
+	}
+	// A disabled document keeps its stored graph; only an enabled document is
+	// rebuilt. Nothing is deleted on this path.
+	if doc.Status != nil && strings.TrimSpace(*doc.Status) == "0" {
+		return result, nil
+	}
+	task, err := dao.NewIngestionTaskDAO().GetByDocumentID(ctx, kcWiringDeps.DB, request.DocumentID)
+	if err != nil {
+		return nil, fmt.Errorf("Graph recompile: load ingestion task: %w", err)
+	}
+	if task != nil && appcommon.IsActiveTaskStatus(task.Status) {
+		return nil, fmt.Errorf("Graph recompile: document %s has an active ingestion task (%s)", request.DocumentID, task.Status)
+	}
+	compilerParams, err := loadWikiCompilerParams(ctx, doc)
+	if err != nil {
+		return nil, fmt.Errorf("Graph recompile: load compiler params: %w", err)
+	}
+	templates, err := resolveGraphTemplates(ctx, request.TenantID, compilerParams)
+	if err != nil {
+		return nil, fmt.Errorf("Graph recompile: resolve templates: %w", err)
+	}
+	if len(templates) == 0 {
+		return result, nil
+	}
+	for _, template := range templates {
+		result.Templates = append(result.Templates, template.ID)
+		if variant, verr := kc.KindToVariant(templateEffectiveKind(template)); verr == nil {
+			result.Variants = append(result.Variants, string(variant))
+		}
+	}
+	result.Templates = appcommon.DeduplicateTrimmed(result.Templates)
+	result.Variants = appcommon.DeduplicateTrimmed(result.Variants)
+	sort.Strings(result.Variants)
+
+	dataset, err := dao.NewKnowledgebaseDAO().GetByID(ctx, kcWiringDeps.DB, request.DatasetID)
+	if err != nil {
+		return nil, fmt.Errorf("Graph recompile: load dataset: %w", err)
+	}
+	ctx = knowledgecompiler.WithDatasetEmbeddingModel(ctx, knowledgeCompilerEmbeddingModelForDataset(dataset))
+	sourceChunks, err := loadDocumentSourceChunks(ctx, request.TenantID, request.DatasetID, request.DocumentID, "Graph recompile")
+	if err != nil {
+		return nil, err
+	}
+	if len(sourceChunks) == 0 {
+		return result, nil
+	}
+
+	newRows := make([]map[string]any, 0)
+	taskTypes := make([]string, 0, len(templates))
+	for _, template := range templates {
+		params := copyStringAnyMap(compilerParams)
+		delete(params, "compilation_template_group_id")
+		delete(params, "compilation_template_group_ids")
+		params["compilation_template_id"] = template.ID
+		component, err := knowledgecompiler.NewKnowledgeCompilerComponent("Compiler", params)
+		if err != nil {
+			return nil, fmt.Errorf("Graph recompile document %s: %w", request.DocumentID, err)
+		}
+		output, err := component.Invoke(ctx, kcWiringDeps.DB, map[string]any{
+			"chunks":     sourceChunks,
+			"tenant_id":  request.TenantID,
+			"dataset_id": request.DatasetID,
+			"kb_id":      request.DatasetID,
+			"doc_id":     request.DocumentID,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("Graph recompile document %s: %w", request.DocumentID, err)
+		}
+		newRows = append(newRows, graphCompiledRows(output, request.DocumentID)...)
+		effectiveKind := templateEffectiveKind(template)
+		if taskType, terr := kc.KindToTaskType(effectiveKind); terr == nil {
+			taskTypes = append(taskTypes, taskType)
+		} else if variant, verr := kc.KindToVariant(effectiveKind); verr == nil {
+			if taskType := kc.VariantToTaskType(variant); taskType != "" {
+				taskTypes = append(taskTypes, taskType)
+			}
+		}
+	}
+
+	newIDs := make(map[string]struct{}, len(newRows))
+	for _, row := range newRows {
+		switch strings.ToLower(strings.TrimSpace(anyString(row["type_kwd"]))) {
+		case "entity":
+			result.Entities++
+		case "relation":
+			result.Relations++
+		}
+		if id := strings.TrimSpace(anyString(row["id"])); id != "" {
+			newIDs[id] = struct{}{}
+		}
+	}
+	result.Written = len(newRows)
+	indexName := fmt.Sprintf("ragflow_%s", request.TenantID)
+	if len(newRows) > 0 {
+		if _, err := kcWiringDeps.Engine.InsertChunks(ctx, newRows, indexName, request.DatasetID, ""); err != nil {
+			return nil, fmt.Errorf("Graph recompile document %s: write graph rows: %w", request.DocumentID, err)
+		}
+	}
+	deleted, err := deleteStaleDocumentGraphRows(ctx, request.TenantID, request.DatasetID, request.DocumentID, newIDs)
+	if err != nil {
+		return nil, fmt.Errorf("Graph recompile document %s: remove stale graph rows: %w", request.DocumentID, err)
+	}
+	result.Deleted = deleted
+	taskTypes = appcommon.DeduplicateTrimmed(taskTypes)
+	if err := knowledge_compile.PublishCompleted(ctx, request.TenantID, request.DatasetID, request.DocumentID, result.Variants, taskTypes); err != nil {
+		return nil, fmt.Errorf("Graph recompile document %s: publish completed event: %w", request.DocumentID, err)
+	}
+	return result, nil
+}
+
+// graphCompiledRows keeps only the graph/mindmap entity and relation rows
+// produced by one compiler invocation. Upstream source chunks are returned in
+// the same output slice and are distinguished by their missing compile_kwd.
+func graphCompiledRows(output map[string]any, documentID string) []map[string]any {
+	rows := make([]map[string]any, 0)
+	items, _ := output["chunks"].([]any)
+	now := time.Now().Format("2006-01-02 15:04:05")
+	for _, item := range items {
+		row, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		compileKWD := enginetypes.CanonicalCompilationKind(anyString(row["compile_kwd"]))
+		if compileKWD != "graph" && compileKWD != "mind_map" {
+			continue
+		}
+		kind := strings.ToLower(strings.TrimSpace(anyString(row["type_kwd"])))
+		if kind != "entity" && kind != "relation" {
+			continue
+		}
+		if strings.TrimSpace(anyString(row["id"])) == "" {
+			continue
+		}
+		row["doc_id"] = documentID
+		row["scope_kwd"] = "doc"
+		row["available_int"] = 0
+		row["update_time"] = now
+		indexdoc.RenameTextToContentWithWeight(row)
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// deleteStaleDocumentGraphRows removes the document's previous graph rows after
+// the replacement rows have been written. Tree products share the
+// type_kwd=entity/relation shape but are not part of a graph/mindmap recompile,
+// so they are excluded; the newly written rows are kept by ID.
+func deleteStaleDocumentGraphRows(ctx context.Context, tenantID, datasetID, documentID string, keepIDs map[string]struct{}) (int, error) {
+	docEngine := kcWiringDeps.Engine
+	if docEngine == nil {
+		return 0, fmt.Errorf("document engine is unavailable")
+	}
+	indexName := fmt.Sprintf("ragflow_%s", tenantID)
+	filters := []map[string]any{
+		{
+			"doc_id":    []string{documentID},
+			"scope_kwd": []string{"doc"},
+			"type_kwd":  []string{"entity", "relation"},
+		},
+		{
+			"doc_id":              []string{documentID},
+			"scope_kwd":           []string{"doc"},
+			"knowledge_graph_kwd": []string{"entity", "relation"},
+		},
+		{
+			"doc_id":             []string{documentID},
+			"compiled_graph_kwd": []string{"graph"},
+		},
+	}
+	seen := make(map[string]struct{})
+	staleIDs := make([]string, 0)
+	for _, filter := range filters {
+		for offset := 0; ; offset += 1000 {
+			res, err := docEngine.Search(ctx, &enginetypes.SearchRequest{
+				IndexNames:   []string{indexName},
+				KbIDs:        []string{datasetID},
+				Offset:       offset,
+				Limit:        1000,
+				SelectFields: []string{"id", "compile_kwd"},
+				Filter:       filter,
+			})
+			if err != nil {
+				return 0, err
+			}
+			if res == nil {
+				break
+			}
+			for _, row := range res.Chunks {
+				id := strings.TrimSpace(anyString(row["id"]))
+				if id == "" {
+					continue
+				}
+				if _, keep := keepIDs[id]; keep {
+					continue
+				}
+				compileKWD := enginetypes.CanonicalCompilationKind(anyString(row["compile_kwd"]))
+				if compileKWD == "tree" || compileKWD == "page_index" || compileKWD == "wiki" {
+					continue
+				}
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				seen[id] = struct{}{}
+				staleIDs = append(staleIDs, id)
+			}
+			if len(res.Chunks) == 0 || int64(offset+len(res.Chunks)) >= res.Total {
+				break
+			}
+		}
+	}
+	if len(staleIDs) == 0 {
+		return 0, nil
+	}
+	if _, err := docEngine.DeleteChunks(ctx, map[string]any{"id": staleIDs, "kb_id": datasetID}, indexName, datasetID); err != nil {
+		return 0, err
+	}
+	return len(staleIDs), nil
 }
 
 func wikiCompiledRows(output map[string]any) []map[string]any {
@@ -812,7 +1092,7 @@ func newKnowledgeCompilerTemplateResolver() kc.TemplateResolver {
 		}
 		return kc.TemplateInfo{
 			ID:     t.ID,
-			Kind:   t.Kind,
+			Kind:   templateEffectiveKind(*t),
 			Config: map[string]any(t.Config),
 		}, nil
 	}

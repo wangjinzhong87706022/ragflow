@@ -8,7 +8,9 @@ package structure
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"ragflow/internal/agent/runtime"
@@ -154,8 +156,11 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	type extractedBatch struct {
 		nodes, edges []map[string]any
 		batchIDs     []string
+		text         string
 	}
 	extracted := make([]extractedBatch, len(batches))
+	batchErrors := make([]error, len(batches))
+	failedBatchChunks := make([][]string, len(batches))
 	perBatch := make([][]common.Product, len(batches))
 	jobs := make([]func() error, 0, len(batches))
 	// The progress callback is supplied by the caller and is not required to be
@@ -180,7 +185,16 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 			}
 			nodes, edges, err := extractHypergraph(ctx, deps, cfg, nodePrompt, edgePromptTmpl, packed)
 			if err != nil {
-				return err
+				wrapped := fmt.Errorf("batch %d/%d (%d chunk(s): %s): %w",
+					i+1, len(batches), len(batchIDs), strings.Join(batchIDs, ", "), err)
+				batchErrors[i] = wrapped
+				failedBatchChunks[i] = batchIDs
+				progressMu.Lock()
+				runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
+					"%s-template: batch %d/%d failed, %d chunk(s) not compiled (%s): %s",
+					compileType, i+1, len(batches), len(batchIDs), strings.Join(batchIDs, ", "), err.Error()))
+				progressMu.Unlock()
+				return wrapped
 			}
 			// Evidence gate (mirrors _struct_process_batch): validate
 			// quotes while the batch's source text is still in hand. It is
@@ -198,7 +212,11 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 			// Keep embedding out of the compiler-pool worker. buildRows calls
 			// Embed.Encode, which may submit its own batch jobs to that pool;
 			// the serial loop after runBatches owns it.
-			extracted[i] = extractedBatch{nodes: nodes, edges: edges, batchIDs: batchIDs}
+			sourceText := ""
+			for _, text := range textByID {
+				sourceText += "\n" + text
+			}
+			extracted[i] = extractedBatch{nodes: nodes, edges: edges, batchIDs: batchIDs, text: sourceText}
 			progressMu.Lock()
 			runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 				"%s-template: batch %d/%d done: %d entities, %d relations",
@@ -212,6 +230,9 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	// shared global compiler pool (vCPU-sized) when a submitter is wired in,
 	// otherwise fall back to serial execution (historic default).
 	if err := runBatches(ctx, jobs); err != nil {
+		if summary := summarizeBatchFailures(batchErrors, failedBatchChunks, len(batches), len(inputs.Chunks)); summary != nil {
+			return common.Outputs{}, summary
+		}
 		return common.Outputs{}, err
 	}
 	mapWindow.Report(ctx, 1)
@@ -232,9 +253,13 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 		if len(result.batchIDs) == 0 {
 			continue
 		}
-		rows, err := buildRows(ctx, deps, cfg, result.nodes, result.edges, result.batchIDs)
+		rows, err := buildRows(ctx, deps, cfg, result.nodes, result.edges, result.batchIDs, result.text)
 		if err != nil {
-			return common.Outputs{}, err
+			runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
+				"%s-template: embedding failed, %d chunk(s) not compiled (%s): %s",
+				compileType, len(result.batchIDs), strings.Join(result.batchIDs, ", "), err.Error()))
+			return common.Outputs{}, fmt.Errorf("embed batch %d/%d (%d chunk(s): %s): %w",
+				i+1, len(extracted), len(result.batchIDs), strings.Join(result.batchIDs, ", "), err)
 		}
 		perBatch[i] = rows
 		rowCount += len(rows)
@@ -271,7 +296,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	}
 	remainingWindow.Sub(2, 4).Report(ctx, 1)
 	stats := deduper.Stats()
-	prods := filterSelfLoopRelations(deduper.Rows())
+	prods := common.FilterOrphanRelations(filterSelfLoopRelations(deduper.Rows()))
 	runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 		"%s-template: dedup done: %d row(s), %d duplicate(s) dropped",
 		compileType, len(prods), stats.DuplicatesDropped))
@@ -308,6 +333,37 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 		DuplicatesDropped: stats.DuplicatesDropped,
 	}
 	return out, nil
+}
+
+// summarizeBatchFailures aggregates the failed extraction batches into one
+// diagnostic carrying the failure count, the affected chunk count, and the
+// first error chain. Successful batches that simply extracted no entities are
+// never reported as failures.
+func summarizeBatchFailures(batchErrors []error, failedChunks [][]string, totalBatches, totalChunks int) error {
+	errs := make([]error, 0, len(batchErrors))
+	chunks := make([]string, 0)
+	seen := make(map[string]struct{})
+	for i, err := range batchErrors {
+		if err == nil {
+			continue
+		}
+		errs = append(errs, err)
+		for _, id := range failedChunks[i] {
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			chunks = append(chunks, id)
+		}
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d/%d extraction batch(es) failed; %d/%d chunk(s) not compiled (%s): %w",
+		len(errs), totalBatches, len(chunks), totalChunks, strings.Join(chunks, ", "), errors.Join(errs...))
 }
 
 // capBatchChunkCount splits window-packed batches into sub-batches of at most

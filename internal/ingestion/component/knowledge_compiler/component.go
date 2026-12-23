@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"ragflow/internal/agent/runtime"
 	clog "ragflow/internal/common"
@@ -254,6 +255,7 @@ func (c *KnowledgeCompilerComponent) Invoke(ctx context.Context, db *gorm.DB, in
 	// are retrieved by the same queries, so they tokenize with the dataset
 	// language the Tokenizer component uses.
 	language := globals.GlobalOrInput(ctx, inputs, "lang", "English")
+	out.Products = filterGraphVariantOrphans(out.Products)
 	compiled, err := productsToChunkDocs(out.Products, language)
 	if err != nil {
 		return nil, err
@@ -406,8 +408,32 @@ func kindOrVariant(p common.Product) string {
 // schema.ChunkDoc values aligned to conf/infinity_mapping.json. Product.Meta is
 // not persisted: only engine columns are written, because Infinity rejects an
 // insert naming an unknown column.
+// filterGraphVariantOrphans drops relation products whose endpoints are absent
+// from the entity products of the same graph compilation (structure / mindmap /
+// tree). Wiki pages carry their own relation rows in a different variant, so
+// they are deliberately excluded from this pass.
+func filterGraphVariantOrphans(products []common.Product) []common.Product {
+	graph := make([]common.Product, 0, len(products))
+	others := make([]common.Product, 0, len(products))
+	for _, p := range products {
+		kind := common.MetaString(p.Meta, "kind")
+		isGraph := (p.Variant == common.VariantStructure || p.Variant == common.VariantMindmap || p.Variant == common.VariantTree) &&
+			(kind == "entity" || kind == "relation")
+		if isGraph {
+			graph = append(graph, p)
+			continue
+		}
+		others = append(others, p)
+	}
+	if len(graph) == 0 {
+		return products
+	}
+	return append(others, common.FilterOrphanRelations(graph)...)
+}
+
 func productsToChunkDocs(products []common.Product, language string) ([]schema.ChunkDoc, error) {
 	tok := tokenizer.New(language)
+	now := time.Now().Format("2006-01-02 15:04:05")
 	docs := make([]schema.ChunkDoc, 0, len(products))
 	for _, p := range products {
 		doc := schema.ChunkDoc{
@@ -458,6 +484,9 @@ func productsToChunkDocs(products []common.Product, language string) ([]schema.C
 		if err := doc.SetExtraValue("scope_kwd", "doc"); err != nil {
 			return nil, err
 		}
+		if err := doc.SetExtraValue("update_time", now); err != nil {
+			return nil, err
+		}
 		if p.ParentID != "" {
 			if err := doc.SetExtraValue("parent_kwd", p.ParentID); err != nil {
 				return nil, err
@@ -476,6 +505,11 @@ func productsToChunkDocs(products []common.Product, language string) ([]schema.C
 		}
 		if ids := common.MetaStringSlice(p.Meta, "source_doc_ids"); len(ids) > 0 {
 			if err := doc.SetExtraValue("source_doc_ids", ids); err != nil {
+				return nil, err
+			}
+		}
+		if confidence := common.MetaString(p.Meta, "confidence"); confidence != "" {
+			if err := doc.SetExtraValue("graph_confidence_kwd", confidence); err != nil {
 				return nil, err
 			}
 		}

@@ -14,8 +14,10 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,6 +25,7 @@ import (
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/entity"
+	"ragflow/internal/ingestion/knowledge_compile"
 	"ragflow/internal/permission"
 	"ragflow/internal/service"
 	dataset "ragflow/internal/service/dataset"
@@ -171,6 +174,31 @@ func (h *DatasetArtifactHandler) filterStructureSources(c *gin.Context, datasetI
 	graph.TotalEntities = graph.ReturnedEntities
 	graph.TotalRelations = graph.ReturnedRelations
 	return nil
+}
+
+// canonicalizeDocumentGraphResponse applies the same deterministic naming
+// policy used by the dataset-level merge to doc-level graph rows, so both
+// views agree even before the doc-level products are re-extracted.
+func canonicalizeDocumentGraphResponse(ctx context.Context, tenantID string, graph *datasetartifact.DocumentStructureGraphResponse) {
+	if graph == nil {
+		return
+	}
+	for i := range graph.Templates {
+		templateID := graph.Templates[i].TemplateID
+		for _, node := range graph.Templates[i].Entities {
+			if name, ok := node["name"].(string); ok {
+				node["name"] = knowledge_compile.CanonicalizeGraphName(ctx, tenantID, templateID, name)
+			}
+		}
+		for _, edge := range graph.Templates[i].Relations {
+			if from, ok := edge["from"].(string); ok {
+				edge["from"] = knowledge_compile.CanonicalizeGraphName(ctx, tenantID, templateID, from)
+			}
+			if to, ok := edge["to"].(string); ok {
+				edge["to"] = knowledge_compile.CanonicalizeGraphName(ctx, tenantID, templateID, to)
+			}
+		}
+	}
 }
 
 func (h *DatasetArtifactHandler) filterDocumentStructureSources(c *gin.Context, datasetID string, graph *datasetartifact.DocumentStructureGraphResponse) error {
@@ -742,7 +770,31 @@ func (h *DatasetArtifactHandler) GetDocumentGraph(c *gin.Context) {
 		common.RespondError(c, common.CodeServerError, "failed to validate artifact source permissions")
 		return
 	}
+	canonicalizeDocumentGraphResponse(c.Request.Context(), tenantID, resp)
 	common.RespondSuccess(c, resp, "success")
+}
+
+// GetGraphQuality handles GET /datasets/<dataset_id>/structure/graph/quality
+// and GET /datasets/<dataset_id>/documents/<document_id>/structure/graph/quality.
+func (h *DatasetArtifactHandler) GetGraphQuality(c *gin.Context) {
+	_, tenantID, _ := h.datasetOwner(c, c.Param("dataset_id"))
+	if tenantID == "" {
+		return
+	}
+	datasetID := c.Param("dataset_id")
+	documentID := strings.TrimSpace(c.Param("document_id"))
+	if documentID != "" {
+		if err := service.CheckDocumentAccess(c.Request.Context(), documentID, datasetID, permission.OperationRead); err != nil {
+			respondPermissionError(c, err, true)
+			return
+		}
+	}
+	report, err := h.svc.EvaluateGraphQuality(c.Request.Context(), tenantID, datasetID, documentID)
+	if err != nil {
+		common.RespondError(c, common.CodeDataError, err.Error())
+		return
+	}
+	common.RespondSuccess(c, report, "success")
 }
 
 // GetDocumentClaims handles GET /documents/<document_id>/structure/claims —
@@ -790,6 +842,86 @@ func (h *DatasetArtifactHandler) GetDocumentClaims(c *gin.Context) {
 		return
 	}
 	common.RespondSuccess(c, gin.H{"claims": claims, "total": total, "offset": offset, "limit": limit}, "success")
+}
+
+// RecompileDocumentGraph handles POST /datasets/<dataset_id>/documents/<document_id>/structure/graph/recompile
+// and POST /datasets/<dataset_id>/documents/graph-recompile. It rebuilds only
+// the document's graph/mindmap products from stored chunks (no parser or
+// chunker rerun) and refreshes the dataset-level merged graph.
+func (h *DatasetArtifactHandler) RecompileDocumentGraph(c *gin.Context) {
+	common.StartOperationLog(c, "recompile_dataset_document_graph")
+	defer common.FinishOperationLog(c)
+
+	_, tenantID, _ := h.datasetOwner(c, c.Param("dataset_id"))
+	if tenantID == "" {
+		return
+	}
+	datasetID := c.Param("dataset_id")
+	documentIDs := make([]string, 0, 1)
+	multiple := false
+	if id := strings.TrimSpace(c.Param("document_id")); id != "" {
+		documentIDs = append(documentIDs, id)
+	} else {
+		var req struct {
+			DocumentID  string   `json:"document_id"`
+			DocumentIDs []string `json:"document_ids"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			common.RespondError(c, common.CodeDataError, err.Error())
+			return
+		}
+		if id := strings.TrimSpace(req.DocumentID); id != "" {
+			documentIDs = append(documentIDs, id)
+		}
+		for _, id := range req.DocumentIDs {
+			if id = strings.TrimSpace(id); id != "" {
+				documentIDs = append(documentIDs, id)
+			}
+		}
+		multiple = strings.TrimSpace(req.DocumentID) == "" && len(req.DocumentIDs) > 0
+	}
+	if len(documentIDs) == 0 {
+		common.RespondError(c, common.CodeDataError, "`document_id` or `document_ids` is required")
+		return
+	}
+	seen := make(map[string]struct{}, len(documentIDs))
+	uniqueIDs := documentIDs[:0]
+	for _, id := range documentIDs {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	documentIDs = uniqueIDs
+	for _, documentID := range documentIDs {
+		if err := service.CheckDocumentAccess(c.Request.Context(), documentID, datasetID, permission.OperationUpdate); err != nil {
+			respondPermissionError(c, err, true)
+			return
+		}
+	}
+	results := make([]*knowledge_compile.GraphRecompileResult, 0, len(documentIDs))
+	for _, documentID := range documentIDs {
+		result, err := knowledge_compile.RecompileDocumentGraph(c.Request.Context(), knowledge_compile.GraphRecompileRequest{
+			TenantID:   tenantID,
+			DatasetID:  datasetID,
+			DocumentID: documentID,
+		})
+		if err != nil {
+			if errors.Is(err, knowledge_compile.ErrGraphRecompilerNotConfigured) {
+				common.RespondError(c, common.CodeServerError, err.Error())
+			} else {
+				common.RespondError(c, common.CodeDataError, err.Error())
+			}
+			return
+		}
+		results = append(results, result)
+	}
+	if multiple || len(results) != 1 {
+		common.RespondSuccess(c, gin.H{"results": results}, "success")
+		return
+	}
+	common.RespondSuccess(c, results[0], "success")
 }
 
 // DeleteDocumentGraph handles DELETE /documents/<document_id>/structure/graph — delete document structure graph.

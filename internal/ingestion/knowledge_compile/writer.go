@@ -115,6 +115,25 @@ type StructureBucket struct {
 	RelationType string
 	// MentionCount is the entity mention count (mention_count_int); 0 when unset.
 	MentionCount int
+	// MentionByDoc records each source document's contribution so a dataset
+	// re-merge can recompute MentionCount idempotently instead of accumulating
+	// once per merge pass.
+	MentionByDoc map[string]int
+	// OriginalNames carries pre-normalization entity names / relation endpoints.
+	// The dataset merger uses them to retire stale rows whose identity changed
+	// after canonicalization (otherwise those rows would survive forever).
+	OriginalNames []string
+	// OriginalRelationTypes records predicates replaced at merge time so the
+	// superseded dataset rows can be retired (identity includes the predicate).
+	OriginalRelationTypes []string
+	// Confidence is the strongest grounding level seen across the products
+	// folded into this bucket: verified beats grounded.
+	Confidence string
+	// CreateTime / CreateTimestamp preserve the original creation timestamp of
+	// an existing dataset row across merges; empty/zero means this is the first
+	// write and WriteMergedStructure stamps now.
+	CreateTime      string
+	CreateTimestamp float64
 }
 
 // engineWriter persists dataset-level merged products through the injected
@@ -565,6 +584,9 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 				"type":        typ,
 				"description": desc,
 			}
+			if len(b.MentionByDoc) > 0 {
+				payloadMap["source_doc_mention_counts"] = b.MentionByDoc
+			}
 		}
 		payloadBytes, err := json.Marshal(payloadMap)
 		if err != nil {
@@ -572,8 +594,9 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 		}
 		payload := string(payloadBytes)
 		contentLTKS, contentSMLTKS := tokenizeWikiGraphContent(tok, "", kccommon.PayloadDescription(payloadMap, nil))
+		createTime, createTS := structureBucketCreateTime(b, now)
 		row := map[string]interface{}{
-			// Stable dataset-level id keyed on the template-scoped entity name or
+			// Stable dataset-level id keyed by the template-scoped entity name or
 			// relation identity plus the raw compile kind.
 			"id":                   bid,
 			"doc_id":               kb,
@@ -586,11 +609,15 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 			"content_sm_ltks":      contentSMLTKS,
 			"source_doc_ids":       b.SourceDocIDs,
 			"source_chunk_ids":     b.SourceChunkIDs,
-			"create_time":          now.Format("2006-01-02 15:04:05"),
-			"create_timestamp_flt": float64(now.Unix()),
+			"create_time":          createTime,
+			"create_timestamp_flt": createTS,
+			"update_time":          now.Format("2006-01-02 15:04:05"),
 		}
 		if b.TemplateID != "" {
 			row["compilation_template_ids"] = []string{b.TemplateID}
+		}
+		if b.Confidence != "" {
+			row["graph_confidence_kwd"] = b.Confidence
 		}
 		if b.FromEntity != "" || b.ToEntity != "" {
 			// relation row: carries from/to entities; kind=relation, no name_kwd.
@@ -601,8 +628,15 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 			row["type_kwd"] = "entity"
 			row["name_kwd"] = strings.ToLower(b.Name)
 			row["entity_type_kwd"] = b.Type
-			if b.MentionCount > 0 {
-				row["mention_count_int"] = b.MentionCount
+			mentionCount := b.MentionCount
+			if len(b.MentionByDoc) > 0 {
+				mentionCount = 0
+				for _, n := range b.MentionByDoc {
+					mentionCount += n
+				}
+			}
+			if mentionCount > 0 {
+				row["mention_count_int"] = mentionCount
 			}
 		}
 		if len(b.Vector) > 0 {
@@ -628,7 +662,7 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 			continue
 		}
 		seenKwd[ckwd] = true
-		rows = append(rows, map[string]interface{}{
+		metaRow := map[string]interface{}{
 			"id":                   "dataset_build_meta_" + hashStr(tenant+"\x00"+kb+"\x00"+ckwd),
 			"doc_id":               kb,
 			"kb_id":                kb,
@@ -638,7 +672,15 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 			"type_kwd":             "kg_build_meta",
 			"create_time":          now.Format("2006-01-02 15:04:05"),
 			"create_timestamp_flt": float64(now.Unix()),
-		})
+			"update_time":          now.Format("2006-01-02 15:04:05"),
+		}
+		// compilation_template_ids is already part of the shared chunk schema;
+		// recording it on the build marker makes the build traceable to the
+		// template that produced it.
+		if b.TemplateID != "" {
+			metaRow["compilation_template_ids"] = []string{b.TemplateID}
+		}
+		rows = append(rows, metaRow)
 	}
 	if len(rows) == 0 {
 		return nil
@@ -674,9 +716,31 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 
 func mergeExistingStructureBuckets(ctx context.Context, eng engine.DocEngine, baseName, tenant, kb string, buckets []StructureBucket) ([]string, error) {
 	byIdentity := make(map[string]int, len(buckets))
+	// A deterministic normalization can rename an entity or a relation
+	// endpoint. The old dataset row no longer matches any bucket identity, so
+	// without this map it would survive every future merge. Map the
+	// pre-normalization identities back to the bucket that superseded them.
+	aliasBuckets := make(map[string]int)
 	compileKinds := make([]string, 0, len(buckets))
 	for i := range buckets {
 		byIdentity[structureBucketIdentity(buckets[i])] = i
+		// A predicate rewrite or endpoint swap changes the relation identity.
+		// Retire rows keyed by the old predicate/order as well.
+		for _, oldType := range buckets[i].OriginalRelationTypes {
+			probe := buckets[i]
+			probe.RelationType = oldType
+			aliasBuckets[structureBucketIdentity(probe)] = i
+			probe.FromEntity, probe.ToEntity = probe.ToEntity, probe.FromEntity
+			aliasBuckets[structureBucketIdentity(probe)] = i
+		}
+		for _, old := range buckets[i].OriginalNames {
+			if buckets[i].FromEntity != "" || buckets[i].ToEntity != "" {
+				aliasBuckets[structureBucketIdentityWith(buckets[i], "", old, buckets[i].ToEntity)] = i
+				aliasBuckets[structureBucketIdentityWith(buckets[i], "", buckets[i].FromEntity, old)] = i
+			} else {
+				aliasBuckets[structureBucketIdentityWith(buckets[i], old, "", "")] = i
+			}
+		}
 		compileKinds = common.AppendUnique(compileKinds, []string{structureCompileKind(buckets[i].CompileKwd)})
 	}
 	if len(byIdentity) == 0 {
@@ -693,6 +757,7 @@ func mergeExistingStructureBuckets(ctx context.Context, eng engine.DocEngine, ba
 				"id", "compile_kwd", "compilation_template_ids", "compilation_template_kind_kwd",
 				"type_kwd", "knowledge_graph_kwd", "name_kwd", "entity_type_kwd", "from_entity_kwd", "to_entity_kwd",
 				"content_with_weight", "source_doc_ids", "source_chunk_ids",
+				"create_time", "create_timestamp_flt",
 			},
 			Filter: map[string]interface{}{
 				"kb_id":               kb,
@@ -710,6 +775,19 @@ func mergeExistingStructureBuckets(ctx context.Context, eng engine.DocEngine, ba
 			identity := structureRowIdentity(row)
 			idx, ok := byIdentity[identity]
 			if !ok {
+				aliasIdx, isAlias := aliasBuckets[identity]
+				if !isAlias {
+					continue
+				}
+				// Retire the superseded row and carry its provenance over.
+				bucket := &buckets[aliasIdx]
+				bucket.SourceDocIDs = common.AppendUnique(bucket.SourceDocIDs, firstStringSlice(row["source_doc_ids"]))
+				bucket.SourceChunkIDs = common.AppendUnique(bucket.SourceChunkIDs, firstStringSlice(row["source_chunk_ids"]))
+				mergeStructureCreateTime(bucket, row)
+				mergeMentionCounts(bucket, structureRowPayload(row))
+				if id := structureString(row["id"]); id != "" {
+					stale[id] = true
+				}
 				continue
 			}
 			bucket := &buckets[idx]
@@ -718,7 +796,9 @@ func mergeExistingStructureBuckets(ctx context.Context, eng engine.DocEngine, ba
 			}
 			bucket.SourceDocIDs = common.AppendUnique(bucket.SourceDocIDs, firstStringSlice(row["source_doc_ids"]))
 			bucket.SourceChunkIDs = common.AppendUnique(bucket.SourceChunkIDs, firstStringSlice(row["source_chunk_ids"]))
+			mergeStructureCreateTime(bucket, row)
 			payload := structureRowPayload(row)
+			mergeMentionCounts(bucket, payload)
 			if bucket.FromEntity == "" && bucket.ToEntity == "" {
 				existingType := structureString(row["entity_type_kwd"])
 				if existingType == "" {
@@ -744,6 +824,42 @@ func mergeExistingStructureBuckets(ctx context.Context, eng engine.DocEngine, ba
 	return ids, nil
 }
 
+// mergeStructureCreateTime carries an existing dataset row's creation time onto
+// the bucket so a later merge preserves it while refreshing update_time.
+func mergeStructureCreateTime(bucket *StructureBucket, row map[string]interface{}) {
+	if bucket == nil || bucket.CreateTime != "" {
+		return
+	}
+	created := structureString(row["create_time"])
+	if created == "" {
+		return
+	}
+	bucket.CreateTime = created
+	if bucket.CreateTimestamp == 0 {
+		if raw, ok := row["create_timestamp_flt"].(float64); ok && raw > 0 {
+			bucket.CreateTimestamp = raw
+		} else if parsed, err := time.Parse("2006-01-02 15:04:05", created); err == nil {
+			bucket.CreateTimestamp = float64(parsed.Unix())
+		}
+	}
+}
+
+func structureBucketCreateTime(bucket StructureBucket, now time.Time) (string, float64) {
+	created := strings.TrimSpace(bucket.CreateTime)
+	ts := bucket.CreateTimestamp
+	if created == "" {
+		created = now.Format("2006-01-02 15:04:05")
+	}
+	if ts <= 0 {
+		if parsed, err := time.Parse("2006-01-02 15:04:05", created); err == nil {
+			ts = float64(parsed.Unix())
+		} else {
+			ts = float64(now.Unix())
+		}
+	}
+	return created, ts
+}
+
 func structureCompileKind(compileKwd string) string {
 	if compileKwd = strings.TrimSpace(compileKwd); compileKwd != "" {
 		return types.CanonicalCompilationKind(compileKwd)
@@ -764,12 +880,18 @@ func structureBucketWritable(bucket StructureBucket) bool {
 }
 
 func structureBucketIdentity(bucket StructureBucket) string {
+	return structureBucketIdentityWith(bucket, bucket.Name, bucket.FromEntity, bucket.ToEntity)
+}
+
+// structureBucketIdentityWith computes a bucket identity with explicit
+// name/endpoints, used to retire rows superseded by deterministic renaming.
+func structureBucketIdentityWith(bucket StructureBucket, name, from, to string) string {
 	template := structureTemplateIdentity(bucket.TemplateID, bucket.TemplateKind)
 	compileKwd := structureCompileKind(bucket.CompileKwd)
-	if bucket.FromEntity != "" || bucket.ToEntity != "" {
-		return "relation\x00" + template + "\x00" + compileKwd + "\x00" + normalizedStructureEntityName(bucket.FromEntity) + "\x00" + structureRelationType(bucket.RelationType) + "\x00" + normalizedStructureEntityName(bucket.ToEntity)
+	if bucket.FromEntity != "" || bucket.ToEntity != "" || from != "" || to != "" {
+		return "relation\x00" + template + "\x00" + compileKwd + "\x00" + normalizedStructureEntityName(from) + "\x00" + structureRelationType(bucket.RelationType) + "\x00" + normalizedStructureEntityName(to)
 	}
-	return "entity\x00" + template + "\x00" + compileKwd + "\x00" + normalizedStructureEntityName(bucket.Name)
+	return "entity\x00" + template + "\x00" + compileKwd + "\x00" + normalizedStructureEntityName(name)
 }
 
 func structureRowIdentity(row map[string]interface{}) string {
@@ -815,6 +937,47 @@ func structureRowPayload(row map[string]interface{}) map[string]interface{} {
 		}
 	}
 	return map[string]interface{}{}
+}
+
+// mentionCountsFromPayload reads the per-document contribution map written by
+// WriteMergedStructure. It is intentionally payload-only: no engine schema
+// change is needed, and legacy rows without the map simply contribute nothing.
+func mentionCountsFromPayload(payload map[string]any) map[string]int {
+	out := map[string]int{}
+	raw, ok := payload["source_doc_mention_counts"]
+	if !ok {
+		return out
+	}
+	switch values := raw.(type) {
+	case map[string]any:
+		for docID, value := range values {
+			switch n := value.(type) {
+			case float64:
+				out[docID] = int(n)
+			case int:
+				out[docID] = n
+			case int64:
+				out[docID] = int(n)
+			}
+		}
+	case map[string]int:
+		for docID, n := range values {
+			out[docID] = n
+		}
+	}
+	return out
+}
+
+func mergeMentionCounts(bucket *StructureBucket, payload map[string]any) {
+	for docID, n := range mentionCountsFromPayload(payload) {
+		if n <= 0 {
+			continue
+		}
+		if bucket.MentionByDoc == nil {
+			bucket.MentionByDoc = map[string]int{}
+		}
+		bucket.MentionByDoc[docID] += n
+	}
 }
 
 func structureString(value interface{}) string {

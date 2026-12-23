@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"ragflow/internal/engine"
 	"ragflow/internal/engine/types"
+	"ragflow/internal/ingestion/knowledge_compile"
 	"sort"
 	"strconv"
 	"strings"
@@ -827,6 +828,12 @@ func (h *DatasetsHandler) GetKnowledgeGraph(c *gin.Context) {
 		return
 	}
 	if searchResult == nil || len(searchResult.Chunks) == 0 {
+		// The legacy compact "graph" blob row is no longer written by the
+		// knowledge compiler. Fall back to the dataset-level entity/relation
+		// rows that the compiler actually persists.
+		if graphData := h.buildDatasetKnowledgeGraph(c.Request.Context(), indexName, datasetID); len(graphData) > 0 {
+			result["graph"] = graphData
+		}
 		common.RespondSuccess(c, result, "success")
 		return
 	}
@@ -863,6 +870,190 @@ func (h *DatasetsHandler) GetKnowledgeGraph(c *gin.Context) {
 	}
 
 	common.RespondSuccess(c, result, "success")
+}
+
+// buildDatasetKnowledgeGraph assembles the graph view from the dataset-level
+// compiled entity/relation rows. The compiler no longer writes a single
+// compact "graph" blob, so this is the canonical source for the legacy GET
+// /datasets/:dataset_id/graph endpoint.
+func (h *DatasetsHandler) buildDatasetKnowledgeGraph(ctx context.Context, indexName, datasetID string) map[string]interface{} {
+	docEngine := engine.Get()
+	if docEngine == nil {
+		return nil
+	}
+	filter := map[string]interface{}{
+		"kb_id":       []string{datasetID},
+		"type_kwd":    []string{"entity", "relation"},
+		"scope_kwd":   []string{"dataset"},
+		"compile_kwd": []string{"graph"},
+	}
+	rows := make([]map[string]interface{}, 0, 1024)
+	const pageSize = 500
+	for offset := 0; offset < 20000; offset += pageSize {
+		res, err := docEngine.Search(ctx, &types.SearchRequest{
+			IndexNames: []string{indexName},
+			KbIDs:      []string{datasetID},
+			Offset:     offset,
+			Limit:      pageSize,
+			SelectFields: []string{
+				"id", "type_kwd", "content_with_weight", "name_kwd", "entity_type_kwd",
+				"from_entity_kwd", "to_entity_kwd", "mention_count_int", "scope_kwd", "compile_kwd", "update_time",
+			},
+			Filter: filter,
+		})
+		if err != nil || res == nil || len(res.Chunks) == 0 {
+			break
+		}
+		rows = append(rows, res.Chunks...)
+		if len(rows) >= int(res.Total) || len(res.Chunks) < pageSize {
+			break
+		}
+	}
+	return buildKnowledgeGraphFromRows(rows)
+}
+
+// buildKnowledgeGraphFromRows maps compiled entity/relation rows to the shape
+// consumed by web/src/pages/dataset/knowledge-graph/force-graph.tsx. Payload
+// endpoint keys are accepted in both the dataset-level (from/to) and the
+// document-level (source/target) spellings.
+func buildKnowledgeGraphFromRows(rows []map[string]interface{}) map[string]interface{} {
+	nodes := make([]interface{}, 0, len(rows)/2)
+	edges := make([]interface{}, 0, len(rows)/2)
+	degree := map[string]float64{}
+
+	for _, row := range rows {
+		payload := map[string]interface{}{}
+		if content, ok := row["content_with_weight"].(string); ok && strings.TrimSpace(content) != "" {
+			_ = json.Unmarshal([]byte(content), &payload)
+		}
+		updateTime := firstStringValue(row["update_time"])
+		if updateTime == "" {
+			updateTime = firstStringValue(payload["update_time"])
+		}
+		switch firstStringValue(row["type_kwd"]) {
+		case "entity":
+			name := firstStringValue(payload["name"])
+			if name == "" {
+				name = firstStringValue(row["name_kwd"])
+			}
+			if name == "" {
+				continue
+			}
+			entityType := firstStringValue(payload["type"])
+			if entityType == "" {
+				entityType = firstStringValue(row["entity_type_kwd"])
+			}
+			weight := numericValue(row["mention_count_int"])
+			if weight <= 0 {
+				weight = 1
+			}
+			nodes = append(nodes, map[string]interface{}{
+				"id":          name,
+				"name":        name,
+				"entity_type": entityType,
+				"weight":      weight,
+				"pagerank":    float64(0),
+				"communities": []interface{}{},
+				"update_time": updateTime,
+				"data": map[string]interface{}{
+					"label":       name,
+					"description": firstStringValue(payload["description"]),
+				},
+			})
+		case "relation":
+			from := firstStringValue(payload["from"])
+			to := firstStringValue(payload["to"])
+			if from == "" || to == "" {
+				from = firstStringValue(row["from_entity_kwd"])
+				to = firstStringValue(row["to_entity_kwd"])
+			}
+			if from == "" || to == "" {
+				continue
+			}
+			relType := firstStringValue(payload["type"])
+			if relType == "" {
+				relType = "related"
+			}
+			edges = append(edges, map[string]interface{}{
+				"id":          from + "|" + to + "|" + relType,
+				"source":      from,
+				"target":      to,
+				"weight":      float64(1),
+				"type":        relType,
+				"update_time": updateTime,
+				"data": map[string]interface{}{
+					"label":       relType,
+					"description": firstStringValue(payload["description"]),
+				},
+			})
+			degree[from]++
+			degree[to]++
+		}
+	}
+	for _, node := range nodes {
+		if n, ok := node.(map[string]interface{}); ok {
+			if id, ok := n["id"].(string); ok {
+				n["pagerank"] = degree[id]
+			}
+		}
+	}
+	graphData := map[string]interface{}{"nodes": nodes, "edges": edges}
+	sortKnowledgeGraph(graphData)
+	return graphData
+}
+
+// RebuildKnowledgeGraph re-merges dataset-level knowledge-compilation artifacts
+// from the existing document-level products. It intentionally does not re-run
+// the parser or the LLM extraction; it only replays the completed-event path
+// that rebuilds merged entities/relations, so template/merge-rule changes that
+// affect only the dataset layer take effect without a full re-parse.
+func (h *DatasetsHandler) RebuildKnowledgeGraph(c *gin.Context) {
+	if _, errorCode, errorMessage := GetUser(c); errorCode != common.CodeSuccess {
+		common.RespondError(c, errorCode, errorMessage)
+		return
+	}
+
+	datasetID := strings.TrimSpace(c.Param("dataset_id"))
+	if datasetID == "" {
+		common.RespondError(c, common.CodeDataError, "dataset_id is required")
+		return
+	}
+
+	ctx := c.Request.Context()
+	datasetInstance, code, err := h.datasetsService.GetDataset(ctx, datasetID)
+	if err != nil {
+		common.RespondError(c, code, err.Error())
+		return
+	}
+	tenantID, _ := datasetInstance["tenant_id"].(string)
+	if tenantID == "" {
+		common.RespondError(c, common.CodeDataError, "tenant_id is required")
+		return
+	}
+	docEngine := engine.Get()
+	if docEngine == nil {
+		common.RespondError(c, common.CodeServerError, "Document engine is not initialized")
+		return
+	}
+	if knowledge_compile.DefaultClaimer() == nil {
+		common.RespondError(c, common.CodeServerError, "knowledge compile scheduler is not initialized")
+		return
+	}
+
+	consumer := knowledge_compile.NewConsumer(
+		knowledge_compile.DefaultClaimer(),
+		knowledge_compile.WithStorage(docEngine, dao.DB),
+	)
+	if !consumer.IsStorageConfigured() {
+		common.RespondError(c, common.CodeServerError, "knowledge compile storage is not configured")
+		return
+	}
+	if err := consumer.RebuildDataset(ctx, tenantID, datasetID, "rewrite"); err != nil {
+		jsonInternalError(c, err)
+		return
+	}
+
+	common.RespondSuccess(c, gin.H{"dataset_id": datasetID, "mode": "rewrite"}, "success")
 }
 
 // DeleteKnowledgeGraph handles DELETE /api/v1/datasets/:dataset_id/graph.
@@ -1411,8 +1602,13 @@ func sortKnowledgeGraph(graphData map[string]interface{}) {
 }
 
 func mapSlice(value interface{}) []map[string]interface{} {
-	raw, ok := value.([]interface{})
-	if !ok {
+	var raw []interface{}
+	switch typed := value.(type) {
+	case []map[string]interface{}:
+		return typed
+	case []interface{}:
+		raw = typed
+	default:
 		return nil
 	}
 	result := make([]map[string]interface{}, 0, len(raw))

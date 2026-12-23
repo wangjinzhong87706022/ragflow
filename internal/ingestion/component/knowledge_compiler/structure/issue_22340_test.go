@@ -193,7 +193,7 @@ func TestIssue22340_EndToEndRelationExtraction(t *testing.T) {
 		t.Fatalf("extractHypergraph edges: got %d, want 2 (bug was returning 0)", len(edges))
 	}
 
-	rows, err := buildRows(ctx, deps, cfg, nodes, edges, []string{"c1"})
+	rows, err := buildRows(ctx, deps, cfg, nodes, edges, []string{"c1"}, "")
 	if err != nil {
 		t.Fatalf("buildRows: %v", err)
 	}
@@ -481,6 +481,17 @@ func TestIssue22340_RewriteToSelfLoopFilter(t *testing.T) {
 	}
 }
 
+func findRelationRow(t *testing.T, rows []common.Product) common.Product {
+	t.Helper()
+	for _, row := range rows {
+		if kind, _ := row.Meta["kind"].(string); kind == "relation" {
+			return row
+		}
+	}
+	t.Fatalf("buildRows returned no relation row: %+v", rows)
+	return common.Product{}
+}
+
 // TestIssue22340_ConfiguredEndpointsSurviveReplacement verifies that relations built with
 // custom configured endpoint fields (e.g. left/right) retain both their resolved metadata endpoints
 // AND their payload member fields across LLMMergeDecider.BuildReplacement even when conflicting
@@ -498,12 +509,14 @@ func TestIssue22340_ConfiguredEndpointsSurviveReplacement(t *testing.T) {
 				payload["to_entity"] = "Y"
 			}
 			cfg := CompileConfig{ParserConfig: map[string]any{"identifiers": map[string]any{"relation_members": map[string]any{"source": "left", "target": "right"}}}}
-			rows, err := buildRows(context.Background(), common.Deps{Embed: constEmbedder{dim: 4}}, cfg, nil, []map[string]any{payload}, nil)
-			if err != nil || len(rows) != 1 {
-				t.Fatalf("buildRows: %v rows=%d", err, len(rows))
+			nodes := []map[string]any{{"name": "A"}, {"name": "B"}}
+			rows, err := buildRows(context.Background(), common.Deps{Embed: constEmbedder{dim: 4}}, cfg, nodes, []map[string]any{payload}, nil, "")
+			if err != nil {
+				t.Fatalf("buildRows: %v", err)
 			}
-			if rows[0].Meta["from"] != "A" || rows[0].Meta["to"] != "B" {
-				t.Fatalf("initial endpoints=%v", rows[0].Meta)
+			relationRow := findRelationRow(t, rows)
+			if relationRow.Meta["from"] != "A" || relationRow.Meta["to"] != "B" {
+				t.Fatalf("initial endpoints=%v", relationRow.Meta)
 			}
 			srcField, tgtField := RelationMemberFields(cfg.ParserConfig)
 			d := LLMMergeDecider{Embed: constEmbedder{dim: 4}}
@@ -515,7 +528,7 @@ func TestIssue22340_ConfiguredEndpointsSurviveReplacement(t *testing.T) {
 				mergedInput["from_entity"] = "WRONG_X"
 				mergedInput["to_entity"] = "WRONG_Y"
 			}
-			out, err := d.BuildReplacement(context.Background(), rows[0], rows[0], mergedInput)
+			out, err := d.BuildReplacement(context.Background(), relationRow, relationRow, mergedInput)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -544,16 +557,18 @@ func TestIssue22340_ConfiguredEndpointsSurviveReplacement(t *testing.T) {
 func TestIssue22340_DescriptionMatchingEndpointValueNotOverwritten(t *testing.T) {
 	existingPayload := map[string]any{"left": "A", "right": "B", "description": "A", "type": "linked"}
 	cfg := CompileConfig{ParserConfig: map[string]any{"identifiers": map[string]any{"relation_members": map[string]any{"source": "left", "target": "right"}}}}
-	rows, err := buildRows(context.Background(), common.Deps{Embed: constEmbedder{dim: 4}}, cfg, nil, []map[string]any{existingPayload}, nil)
-	if err != nil || len(rows) != 1 {
-		t.Fatalf("buildRows: %v rows=%d", err, len(rows))
+	nodes := []map[string]any{{"name": "A"}, {"name": "B"}}
+	rows, err := buildRows(context.Background(), common.Deps{Embed: constEmbedder{dim: 4}}, cfg, nodes, []map[string]any{existingPayload}, nil, "")
+	if err != nil {
+		t.Fatalf("buildRows: %v", err)
 	}
+	relationRow := findRelationRow(t, rows)
 	srcField, tgtField := RelationMemberFields(cfg.ParserConfig)
 	d := LLMMergeDecider{Embed: constEmbedder{dim: 4}}
 	d.SetRelationMembers(srcField, tgtField)
 
 	mergedInput := map[string]any{"left": "A", "right": "B", "type": "linked", "description": "richer merged description"}
-	out, err := d.BuildReplacement(context.Background(), rows[0], rows[0], mergedInput)
+	out, err := d.BuildReplacement(context.Background(), relationRow, relationRow, mergedInput)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -30,12 +30,13 @@ const (
 	graphExpansionCap      = 4096 // hub-node expansion cap
 )
 
-var graphEntityFields = []string{"id", "content_with_weight", "name_kwd", "mention_count_int", "source_chunk_ids", "doc_id", "doc_ids_kwd", "source_doc_ids", "scope_kwd"}
-var graphRelationFields = []string{"id", "content_with_weight", "from_entity_kwd", "to_entity_kwd", "doc_id", "doc_ids_kwd", "source_doc_ids", "scope_kwd"}
+var graphEntityFields = []string{"id", "content_with_weight", "name_kwd", "mention_count_int", "source_chunk_ids", "doc_id", "doc_ids_kwd", "source_doc_ids", "scope_kwd", "update_time"}
+var graphRelationFields = []string{"id", "content_with_weight", "from_entity_kwd", "to_entity_kwd", "doc_id", "doc_ids_kwd", "source_doc_ids", "scope_kwd", "update_time"}
 var graphAllFields = []string{
 	"id", "content_with_weight", "name_kwd", "mention_count_int", "source_chunk_ids",
 	"from_entity_kwd", "to_entity_kwd", "type_kwd", "knowledge_graph_kwd", "doc_id", "doc_ids_kwd", "source_doc_ids", "scope_kwd",
-	"compile_kwd", "compilation_template_ids", "compilation_template_kind_kwd",
+	"compile_kwd", "compilation_template_ids", "compilation_template_kind_kwd", "graph_confidence_kwd",
+	"entity_type_kwd", "update_time",
 }
 
 // StructureGraphNode is a projected entity in the structure graph response.
@@ -196,6 +197,7 @@ func projectEntity(row map[string]interface{}) StructureGraphNode {
 		"source_doc_ids":   graphSourceDocIDs(payload, row),
 		"type":             typ,
 		"description":      desc,
+		"update_time":      graphUpdateTime(payload, row),
 	}
 	if mc, ok := graphMentionCount(row); ok {
 		node["mention_count"] = mc
@@ -291,11 +293,25 @@ func projectRelation(row map[string]interface{}) StructureGraphRelation {
 		fallbackSrc := strings.TrimSpace(common.FirstEngineString(row["from_entity_kwd"]))
 		fallbackTgt := strings.TrimSpace(common.FirstEngineString(row["to_entity_kwd"]))
 		if fallbackSrc != "" && fallbackTgt != "" {
-			return StructureGraphRelation{"from": fallbackSrc, "to": fallbackTgt, "type": typ, "source_doc_ids": graphSourceDocIDs(payload, row)}
+			return StructureGraphRelation{"from": fallbackSrc, "to": fallbackTgt, "type": typ, "source_doc_ids": graphSourceDocIDs(payload, row), "update_time": graphUpdateTime(payload, row)}
 		}
 		return nil
 	}
-	return StructureGraphRelation{"from": src, "to": tgt, "type": typ, "source_doc_ids": graphSourceDocIDs(payload, row)}
+	return StructureGraphRelation{"from": src, "to": tgt, "type": typ, "source_doc_ids": graphSourceDocIDs(payload, row), "update_time": graphUpdateTime(payload, row)}
+}
+
+func graphUpdateTime(payload, row map[string]interface{}) string {
+	if row != nil {
+		if v := strings.TrimSpace(common.FirstEngineString(row["update_time"])); v != "" {
+			return v
+		}
+	}
+	if payload != nil {
+		if v, ok := payload["update_time"].(string); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func graphSourceDocIDs(payload, row map[string]interface{}) []string {

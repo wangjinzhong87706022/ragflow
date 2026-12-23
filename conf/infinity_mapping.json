@@ -5,6 +5,7 @@
 	"mom_id": {"type": "varchar", "default": ""},
 	"mom": {"type": "varchar", "default": ""},
 	"create_time": {"type": "varchar", "default": ""},
+	"update_time": {"type": "varchar", "default": ""},
 	"create_timestamp_flt": {"type": "float", "default": 0.0},
 	"img_id": {"type": "varchar", "default": ""},
 	"docnm": {"type": "varchar", "default": "", "analyzer": ["rag-coarse", "rag-fine"], "comment": "docnm_kwd, title_tks, title_sm_tks"},

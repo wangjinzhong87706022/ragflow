@@ -582,18 +582,26 @@ func TestStructureSkipsSelfLoopRelations(t *testing.T) {
 		Type:         TypeHypergraph,
 		ParserConfig: graphParserConfig(),
 	}
-	rows, err := buildRows(context.Background(), deps, cfg, nil, []map[string]any{
+	nodes := []map[string]any{{"name": "Root"}, {"name": "Child"}}
+	rows, err := buildRows(context.Background(), deps, cfg, nodes, []map[string]any{
 		{"type": "linked", "source": "Root", "target": "Root"},
 		{"type": "linked", "source": "Root", "target": "Child"},
-	}, []string{"c1"})
+		{"type": "linked", "source": "Root", "target": "Missing"},
+	}, []string{"c1"}, "")
 	if err != nil {
 		t.Fatalf("buildRows: %v", err)
 	}
-	if len(rows) != 1 {
-		t.Fatalf("rows = %d, want only the non-self relation", len(rows))
+	var rowRelations []common.Product
+	for _, row := range rows {
+		if row.Meta["kind"] == "relation" {
+			rowRelations = append(rowRelations, row)
+		}
+	}
+	if len(rowRelations) != 1 {
+		t.Fatalf("relation rows = %d, want only the non-self relation with known endpoints", len(rowRelations))
 	}
 
-	filtered := filterSelfLoopRelations(append(rows, common.Product{
+	filtered := filterSelfLoopRelations(append(rowRelations, common.Product{
 		Content: payloadJSON(map[string]any{"source": "Child", "target": "Child", "type": "linked"}),
 		Meta:    map[string]any{"kind": "relation", "from": "Child", "to": "Child"},
 	}))

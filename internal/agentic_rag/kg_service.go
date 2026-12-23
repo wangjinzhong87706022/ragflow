@@ -27,6 +27,7 @@ import (
 	"ragflow/internal/common"
 	"ragflow/internal/engine"
 	enginetypes "ragflow/internal/engine/types"
+	"ragflow/internal/ingestion/knowledge_compile"
 )
 
 // Knowledge-graph walk backing the graph_explore tool: seed entity rows for
@@ -225,10 +226,10 @@ func (a *KgAdapter) Explore(ctx context.Context, req KgExploreRequest) (KgExplor
 	}
 
 	docs := nonEmptyStrings(req.DocScope)
-	// Whole-dataset walk: no scope filter. The compacted rows of this corpus
-	// live at scope_kwd=doc, so filtering by scope_kwd=dataset would read the
-	// graph as empty; the harness's dataset default is not carried over.
-	scopeKwd := ""
+	// Read only the dataset-level merged rows. Both doc-level and dataset-level
+	// rows carry available_int=1, so an unscoped walk would return every edge
+	// twice (the two layers have different row ids and survive id dedup).
+	scopeKwd := kgScopeDataset
 	if len(docs) > 0 {
 		scopeKwd = kgScopeDoc
 	}
@@ -439,6 +440,7 @@ func (a *KgAdapter) kgSearchRaw(ctx context.Context, kbID string, docs []string,
 		SelectFields: []string{
 			"id", "content_with_weight", "source_chunk_ids", "doc_id", "docnm_kwd",
 			"name_kwd", "mention_count_int", "from_entity_kwd", "to_entity_kwd",
+			"compilation_template_ids", "graph_confidence_kwd",
 		},
 		Filter: condition,
 		Limit:  limit,
@@ -455,7 +457,39 @@ func (a *KgAdapter) kgSearchRaw(ctx context.Context, kbID string, docs []string,
 	if err != nil {
 		return nil
 	}
-	return res.Chunks
+	rows := res.Chunks
+	if scopeKwd == kgScopeDoc && len(rows) > 0 {
+		tenantID := DatasetTenants(ctx, []string{kbID})[kbID]
+		for _, row := range rows {
+			templateID := kgRowTemplateID(row)
+			for _, key := range []string{"name_kwd", "from_entity_kwd", "to_entity_kwd"} {
+				if value := strings.TrimSpace(kgStr(row[key])); value != "" {
+					row[key] = knowledge_compile.CanonicalizeGraphName(ctx, tenantID, templateID, value)
+				}
+			}
+		}
+	}
+	return rows
+}
+
+// kgRowTemplateID extracts the producing compilation template id from a graph
+// row, accepting both the engine's list form and a plain string.
+func kgRowTemplateID(row map[string]interface{}) string {
+	switch values := row["compilation_template_ids"].(type) {
+	case []string:
+		if len(values) > 0 {
+			return values[0]
+		}
+	case []interface{}:
+		for _, value := range values {
+			if s := strings.TrimSpace(kgStr(value)); s != "" {
+				return s
+			}
+		}
+	case string:
+		return strings.TrimSpace(values)
+	}
+	return ""
 }
 
 // kgSearch searches the KG rows of one dataset with a text match expression.
@@ -630,6 +664,7 @@ func kgParseRelation(row map[string]interface{}) (KgRelation, bool) {
 		return KgRelation{}, false
 	}
 	typ := "related"
+	confidence := kgStr(row["graph_confidence_kwd"])
 	if payload := kgStr(row["content_with_weight"]); payload != "" {
 		var p map[string]interface{}
 		if json.Unmarshal([]byte(payload), &p) == nil {
@@ -638,7 +673,15 @@ func kgParseRelation(row map[string]interface{}) (KgRelation, bool) {
 			} else if t := kgStr(p["relation"]); t != "" {
 				typ = t
 			}
+			if confidence == "" {
+				confidence = kgStr(p["confidence"])
+			}
 		}
+	}
+	// Grounded-only edges are visible in the graph UI but excluded from
+	// agentic multi-hop traversal; legacy rows without the field stay usable.
+	if confidence == "grounded" {
+		return KgRelation{}, false
 	}
 	return KgRelation{
 		ID:             kgStr(row["id"]),

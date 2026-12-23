@@ -294,15 +294,16 @@ func (c *Consumer) processClaim(ctx context.Context, cr ClaimResult) {
 		if errors.Is(batchErr, errClaimSuperseded) {
 			return
 		}
+		failureMessage := formatCompilationFailure(cr.Entries, batchErr)
 		common.Error("knowledge_compile: batch processing failed, leaving batch for retry",
 			batchErr,
 			zap.String("dataset_id", datasetID),
 			zap.Int("entries", len(cr.Entries)))
-		if err := c.scheduler.SetError(ctx, datasetID, cr.Token, batchErr.Error()); err != nil {
+		if err := c.scheduler.SetError(ctx, datasetID, cr.Token, failureMessage); err != nil {
 			common.Warn("knowledge_compile: failed to record error_msg",
 				zap.String("dataset_id", datasetID), zap.Error(err))
 		}
-		if err := c.finishDatasetCompileLog(ctx, cr.Token, logTaskTypes, common.FAILED, batchErr.Error(), -1); err != nil {
+		if err := c.finishDatasetCompileLog(ctx, cr.Token, logTaskTypes, common.FAILED, failureMessage, -1); err != nil {
 			common.Warn("knowledge_compile: failed to finalize dataset ingestion log",
 				zap.String("dataset_id", datasetID), zap.Error(err))
 		}
@@ -321,6 +322,60 @@ func (c *Consumer) processClaim(ctx context.Context, cr ClaimResult) {
 		common.Warn("knowledge_compile: failed to finalize dataset ingestion log",
 			zap.String("dataset_id", datasetID), zap.Error(err))
 	}
+}
+
+// formatCompilationFailure keeps the existing status/error contract (a single
+// error_msg diagnostic and the last dataset ingestion log message) while
+// recording the failed reason together with the affected document and queue
+// entry counts for troubleshooting.
+func formatCompilationFailure(entries []BacklogEntry, err error) string {
+	if err == nil {
+		return ""
+	}
+	docs := make([]string, 0)
+	seenDocs := make(map[string]struct{})
+	variants := make([]string, 0)
+	seenVariants := make(map[string]struct{})
+	for _, entry := range entries {
+		if docID := strings.TrimSpace(entry.DocID); docID != "" {
+			if _, dup := seenDocs[docID]; !dup {
+				seenDocs[docID] = struct{}{}
+				docs = append(docs, docID)
+			}
+		}
+		for _, variant := range entry.Variants {
+			variant = strings.TrimSpace(variant)
+			if variant == "" {
+				continue
+			}
+			if _, dup := seenVariants[variant]; !dup {
+				seenVariants[variant] = struct{}{}
+				variants = append(variants, variant)
+			}
+		}
+	}
+	sort.Strings(docs)
+	sort.Strings(variants)
+
+	const maxListedDocs = 20
+	listedDocs := docs
+	if len(listedDocs) > maxListedDocs {
+		listedDocs = listedDocs[:maxListedDocs]
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "failed batch: %d document(s), %d queue entry/entries", len(docs), len(entries))
+	if len(variants) > 0 {
+		fmt.Fprintf(&b, " [variants: %s]", strings.Join(variants, ", "))
+	}
+	if len(listedDocs) > 0 {
+		fmt.Fprintf(&b, " [docs: %s", strings.Join(listedDocs, ", "))
+		if len(docs) > len(listedDocs) {
+			fmt.Fprintf(&b, ", ... %d more", len(docs)-len(listedDocs))
+		}
+		b.WriteString("]")
+	}
+	fmt.Fprintf(&b, ": %s", err.Error())
+	return b.String()
 }
 
 func (c *Consumer) reportProgress(ctx context.Context, tenant, datasetID, token string, taskTypes []string, progress float64, phase, message string) {
@@ -1692,6 +1747,52 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 	type rkey struct{ template, from, typ, to, ckwd string }
 	entByKey := make(map[ekey]*StructureBucket, 16)
 	relByKey := make(map[rkey]*StructureBucket, 16)
+	// Deterministic naming policy is resolved from the producing template and
+	// applied at dataset-merge time. That way an alias/near-duplicate config
+	// change takes effect through RebuildDataset in seconds, without
+	// re-extracting the document-level products.
+	norms := map[string]NormalizationConfig{}
+	normalizationFor := func(templateID string) NormalizationConfig {
+		if cfg, ok := norms[templateID]; ok {
+			return cfg
+		}
+		cfg := NormalizationConfig{}
+		if c.db != nil && templateID != "" {
+			if info, err := kccommon.ResolveTemplate(ctx, c.db, tenant, templateID); err == nil {
+				cfg = LoadNormalizationConfig(info.Config)
+			}
+		}
+		norms[templateID] = cfg
+		return cfg
+	}
+	// Pre-index entity types and drop compound action entities before bucketing
+	// relations. Their names violate the template's atomic-action rule, and
+	// their edges would otherwise survive as weak/inverted relationships.
+	entityTypeByName := map[string]string{}
+	droppedNames := map[string]bool{}
+	for _, p := range products {
+		if p.Variant != kccommon.VariantStructure && p.Variant != kccommon.VariantMindmap {
+			continue
+		}
+		if kccommon.MetaString(p.Meta, "kind") == "relation" || kccommon.MetaString(p.Meta, "from") != "" {
+			continue
+		}
+		norm := normalizationFor(p.TemplateID)
+		name := norm.CanonicalEntityName(kccommon.MetaString(p.Meta, "name"))
+		if name == "" {
+			continue
+		}
+		typ := kccommon.MetaString(p.Meta, "entity_type")
+		if typ == "" {
+			typ = kccommon.MetaString(p.Meta, "type")
+		}
+		typ = norm.PreferredType(name, typ)
+		if norm.IsCompoundAction(name, typ) {
+			droppedNames[name] = true
+			continue
+		}
+		entityTypeByName[name] = typ
+	}
 	// The authoritative (dataset_structure_merger._do_build) merges EVERY
 	// structure-kind doc row unconditionally — dataset scope is driven by the
 	// task type (structure_graph/timeline/structure_mindmap), NOT by a template
@@ -1709,11 +1810,29 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		}
 		kind := kccommon.MetaString(p.Meta, "kind")
 		template := structureTemplateIdentity(p.TemplateID, p.Kind)
+		norm := normalizationFor(p.TemplateID)
 		from := kccommon.MetaString(p.Meta, "from")
 		to := kccommon.MetaString(p.Meta, "to")
+		fromOld, toOld := from, to
 		if kind == "relation" || (from != "" && to != "") {
+			// Dataset-level graph rows only carry relations that are grounded in
+			// source text. A relation the compiler marked "grounded" stays on the
+			// document row (visible for review) but never enters the merged graph,
+			// which is what agentic multi-hop retrieval consumes. Entities and
+			// historical rows without a confidence field are kept.
+			if structureProductConfidence(p) == "grounded" {
+				continue
+			}
 			from = strings.TrimSpace(from)
 			to = strings.TrimSpace(to)
+			fromCanonical := norm.CanonicalEndpoint(from)
+			toCanonical := norm.CanonicalEndpoint(to)
+			if fromCanonical != from {
+				from = fromCanonical
+			}
+			if toCanonical != to {
+				to = toCanonical
+			}
 			// Skip a relation with an incomplete endpoint pair: writing a bucket
 			// like "A -> " would let multiple malformed relations collapse into
 			// the same dataset row.
@@ -1727,11 +1846,37 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 			if relType == "" {
 				relType = "related"
 			}
+			if droppedNames[from] || droppedNames[to] {
+				continue
+			}
+			oldPredicate := relType
+			relFrom, relTo, relPredicate := norm.NormalizeRelation(
+				from, to, relType, entityTypeByName[from], entityTypeByName[to])
+			predicateChanged := relFrom != from || relTo != to || relPredicate != relType
+			if predicateChanged {
+				from, to, relType = relFrom, relTo, relPredicate
+			}
 			k := rkey{template: template, from: normalizedStructureEntityName(from), typ: structureRelationType(relType), to: normalizedStructureEntityName(to), ckwd: ckwd}
 			b := relByKey[k]
 			if b == nil {
 				b = &StructureBucket{Name: from + " -> " + to, Type: "relation", FromEntity: from, ToEntity: to, CompileKwd: ckwd, TemplateID: p.TemplateID, TemplateKind: p.Kind, RelationType: relType}
 				relByKey[k] = b
+			}
+			if predicateChanged {
+				b.OriginalRelationTypes = common.AppendUnique(b.OriginalRelationTypes, []string{oldPredicate})
+			}
+			if fromOld != from {
+				b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{fromOld})
+			}
+			if toOld != to {
+				b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{toOld})
+			}
+			var payload map[string]any
+			_ = json.Unmarshal([]byte(p.Content), &payload)
+			for _, key := range []string{"normalized_from_entity", "normalized_to_entity"} {
+				if old := kccommon.MetaString(payload, key); old != "" {
+					b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{old})
+				}
 			}
 			appendBucket(b, p)
 			continue
@@ -1745,6 +1890,12 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		if name == "" {
 			continue
 		}
+		nameOld := name
+		name = norm.CanonicalEntityName(name)
+		if name == "" || droppedNames[name] {
+			continue
+		}
+		typ = norm.PreferredType(name, typ)
 		k := ekey{template: template, name: normalizedStructureEntityName(name), ckwd: ckwd}
 		b := entByKey[k]
 		if b == nil {
@@ -1752,6 +1903,15 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 			entByKey[k] = b
 		} else {
 			b.Type = preferredStructureEntityType(b.Type, typ)
+			b.Type = norm.PreferredType(name, b.Type)
+		}
+		if nameOld != name {
+			b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{nameOld})
+		}
+		var payload map[string]any
+		_ = json.Unmarshal([]byte(p.Content), &payload)
+		if old := kccommon.MetaString(payload, "normalized_from"); old != "" {
+			b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{old})
 		}
 		appendBucket(b, p)
 	}
@@ -1861,8 +2021,23 @@ func appendBucket(b *StructureBucket, p kccommon.Product) {
 	// Each entity product carries mention_count ≥ 1 (structure compile.go L231);
 	// mindmap entities carry none, so they contribute a default of 0 and are
 	// simply not stamped (mention_count_int is omitted when 0).
+	confidence := structureProductConfidence(p)
+	switch confidence {
+	case "verified":
+		b.Confidence = "verified"
+	case "grounded":
+		if b.Confidence == "" {
+			b.Confidence = "grounded"
+		}
+	}
 	if mc, ok := kccommon.MetaInt(p.Meta, "mention_count"); ok && mc > 0 {
 		b.MentionCount += int(mc)
+		if b.MentionByDoc == nil {
+			b.MentionByDoc = map[string]int{}
+		}
+		if p.DocID != "" {
+			b.MentionByDoc[p.DocID] += int(mc)
+		}
 	}
 	if len(p.Vector) > 0 {
 		b.VecCount++
@@ -1879,6 +2054,19 @@ func appendBucket(b *StructureBucket, p kccommon.Product) {
 			}
 		}
 	}
+}
+
+// structureProductConfidence reads the grounding level from the product meta,
+// falling back to the content payload for rows read back from storage.
+func structureProductConfidence(p kccommon.Product) string {
+	confidence := kccommon.MetaString(p.Meta, "confidence")
+	if confidence == "" {
+		var payload map[string]any
+		if json.Unmarshal([]byte(p.Content), &payload) == nil {
+			confidence = kccommon.MetaString(payload, "confidence")
+		}
+	}
+	return confidence
 }
 
 // structureProductDescription extracts the plain-text description from a structure

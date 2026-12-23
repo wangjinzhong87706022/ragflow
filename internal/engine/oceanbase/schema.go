@@ -107,6 +107,7 @@ var additiveChunkColumns = []columnDefinition{
 	// keyword form, list-valued JSON fields become arrays so ARRAY_CONTAINS
 	// filters work, and object payloads stay JSON.
 	{"mom", "VARCHAR(256) NULL"},
+	{"update_time", "VARCHAR(19) NULL"},
 	{"name", "VARCHAR(256) NULL"},
 	{"name_kwd", "VARCHAR(256) NULL"},
 	{"important_kwd_empty_count", "INTEGER NULL"},
