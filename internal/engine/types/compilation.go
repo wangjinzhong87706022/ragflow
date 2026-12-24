@@ -246,15 +246,35 @@ func CompilationFilter(filter map[string]any) map[string]any {
 		case "type_kwd":
 			changed := false
 			for _, role := range compilationValues(value) {
-				if strings.HasPrefix(role, "wiki_") && CanonicalCompilationKind(role) == "wiki" {
+				switch {
+				case strings.HasPrefix(role, "wiki_") && CanonicalCompilationKind(role) == "wiki":
 					changed = true
 					alternatives = append(alternatives, wikiRoleFilter(role))
-				} else {
+				case isGraphRowRole(role):
+					changed = true
+					alternatives = append(alternatives, graphRoleFilter(role))
+				default:
 					alternatives = append(alternatives, map[string]any{field: role})
 				}
 			}
 			if !changed {
 				alternatives = nil
+				out[field] = value
+			}
+		case "knowledge_graph_kwd":
+			for _, role := range compilationValues(value) {
+				if strings.TrimSpace(role) == "" {
+					continue
+				}
+				alternatives = append(alternatives, graphRoleFilter(role))
+			}
+			if len(alternatives) == 0 {
+				out[field] = value
+			}
+		case "must_not":
+			if child, ok := value.(map[string]any); ok {
+				out[field] = CompilationFilter(child)
+			} else {
 				out[field] = value
 			}
 		case "entity_type_kwd":
@@ -291,6 +311,38 @@ func CompilationFilter(filter map[string]any) map[string]any {
 		return map[string]any{"and": clauses}
 	}
 	return out
+}
+
+// graphRowRoles are the row kinds the knowledge-graph writers store in
+// type_kwd. Older generations stored the same values in knowledge_graph_kwd,
+// including rows carrying both fields where knowledge_graph_kwd held a
+// compilation marker ("graph") and type_kwd held the row role.
+var graphRowRoles = map[string]struct{}{
+	"entity":           {},
+	"relation":         {},
+	"graph":            {},
+	"subgraph":         {},
+	"community_report": {},
+	"ty2ents":          {},
+	"kg_build_meta":    {},
+}
+
+func isGraphRowRole(role string) bool {
+	_, ok := graphRowRoles[role]
+	return ok
+}
+
+// graphRoleFilter reads canonical type_kwd rows and falls back to the legacy
+// knowledge_graph_kwd column only when type_kwd is absent/blank, so a stored
+// canonical role always wins over an old companion column.
+func graphRoleFilter(role string) map[string]any {
+	return map[string]any{"or": []map[string]any{
+		{"type_kwd": role},
+		{"knowledge_graph_kwd": role, "or": []map[string]any{
+			{"must_not": map[string]any{"exists": "type_kwd"}},
+			{"type_kwd": []string{""}},
+		}},
+	}}
 }
 
 func wikiRoleFilter(role string) map[string]any {

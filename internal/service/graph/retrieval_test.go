@@ -43,7 +43,7 @@ func (m *mockRetrievalEngine) Search(ctx context.Context, req *types.SearchReque
 		return nil, fmt.Errorf("mock: KbIDs cannot be empty")
 	}
 	// --- Original stubbing logic ---
-	kgType, _ := req.Filter["knowledge_graph_kwd"].(string)
+	kgType, _ := req.Filter["type_kwd"].(string)
 	key := kgType
 	if ents, ok := req.Filter["entity_kwd"].([]interface{}); ok && len(ents) > 0 {
 		key = kgType + ":" + ents[0].(string)
@@ -250,7 +250,7 @@ func TestEntitySearch_MultiEntities(t *testing.T) {
 	var capturedText string
 	mock := &searchCaptureEngine{}
 	mock.searchFn = func(ctx context.Context, req *types.SearchRequest) (*types.SearchResult, error) {
-		if kgType, _ := req.Filter["knowledge_graph_kwd"].(string); kgType == "entity" && len(req.MatchExprs) > 0 {
+		if kgType, _ := req.Filter["type_kwd"].(string); kgType == "entity" && len(req.MatchExprs) > 0 {
 			if expr, ok := req.MatchExprs[0].(*types.MatchTextExpr); ok {
 				capturedText = expr.MatchingText
 			}
@@ -263,7 +263,7 @@ func TestEntitySearch_MultiEntities(t *testing.T) {
 		KbIDs:        []string{"kb1"},
 		SelectFields: []string{"entity_kwd", "n_hop_with_weight"},
 		Limit:        50,
-		Filter:       map[string]interface{}{"knowledge_graph_kwd": "entity"},
+		Filter:       map[string]interface{}{"type_kwd": "entity"},
 		MatchExprs: []interface{}{
 			&types.MatchTextExpr{
 				Fields:       []string{"entity_kwd^10", "content_ltks^2"},

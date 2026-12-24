@@ -515,7 +515,7 @@ func graphStr(v interface{}) string {
 func (s *DatasetArtifactService) buildBucket(ctx context.Context, tenantID, datasetID string, scope map[string]interface{}, excludedDocIDs map[string]bool) ([]StructureGraphNode, []StructureGraphRelation, error) {
 	excludedDocIDs = excludedDocIDsOrEmpty(excludedDocIDs)
 	bothCond := copyFilter(scope)
-	bothCond["knowledge_graph_kwd"] = []string{"entity", "relation"}
+	bothCond["type_kwd"] = []string{"entity", "relation"}
 
 	// Count, then fetch the whole bucket in one request at the exact limit. That
 	// lets the engine walk the result set in a single cursor pass (search_after
@@ -696,7 +696,7 @@ var ErrInvalidStructureKind = errors.New("invalid structure kind")
 
 // datasetStructureSupported mirrors the writer's engine guard: only Infinity,
 // Elasticsearch, and OpenSearch resolve the dataset-structure filter keys
-// (scope_kwd + knowledge_graph_kwd). The writer keeps a private copy in the
+// (scope_kwd + type_kwd). The writer keeps a private copy in the
 // knowledge_compile package; this service-side copy keeps the API delete path
 // in agreement without exporting an ingestion-internal helper across package
 // boundaries.
@@ -760,8 +760,8 @@ func (s *DatasetArtifactService) GetDocumentGraph(ctx context.Context, in Docume
 
 	resp := &DocumentStructureGraphResponse{Templates: []DocumentStructureGraphTemplate{}}
 	entityCountFilter := map[string]interface{}{
-		"doc_id":              []string{in.DocumentID},
-		"knowledge_graph_kwd": []string{"entity"},
+		"doc_id":   []string{in.DocumentID},
+		"type_kwd": []string{"entity"},
 	}
 	_, entityTotal, err := graphRowSearch(ctx, in.TenantID, in.DatasetID, []string{"id"}, entityCountFilter, nil, 0, 1, nil)
 	if err != nil {
@@ -794,7 +794,7 @@ func (s *DatasetArtifactService) GetDocumentGraph(ctx context.Context, in Docume
 	}
 
 	// Discover template buckets from the authoritative entity/relation rows.
-	filter := map[string]any{"doc_id": []string{in.DocumentID}, "knowledge_graph_kwd": []string{"entity", "relation"}}
+	filter := map[string]any{"doc_id": []string{in.DocumentID}, "type_kwd": []string{"entity", "relation"}}
 	bucketMetas := map[string]map[string]interface{}{}
 	bucketScopes := map[string]map[string]interface{}{}
 	templateDAO := dao.NewCompilationTemplateDAO()
@@ -899,8 +899,8 @@ func (s *DatasetArtifactService) discoverDocumentGraphTemplateMeta(ctx context.C
 	}
 	templateDAO := dao.NewCompilationTemplateDAO()
 	filter := map[string]interface{}{
-		"doc_id":              []string{documentID},
-		"knowledge_graph_kwd": []string{"entity", "relation"},
+		"doc_id":   []string{documentID},
+		"type_kwd": []string{"entity", "relation"},
 	}
 	return visitGraphTemplateGroups(ctx, tenantID, datasetID, filter, func(row map[string]any) {
 		templateID := rowTemplateID(row)
@@ -978,18 +978,18 @@ func (s *DatasetArtifactService) GetDatasetStructure(ctx context.Context, in Dat
 
 	templateIDs := map[string]struct{}{}
 	entityCountFilter := map[string]interface{}{
-		"knowledge_graph_kwd": []string{"entity"},
-		"scope_kwd":           []string{"dataset"},
-		"compile_kwd":         []string{types.CanonicalCompilationKind(resolved)},
+		"type_kwd":    []string{"entity"},
+		"scope_kwd":   []string{"dataset"},
+		"compile_kwd": []string{types.CanonicalCompilationKind(resolved)},
 	}
 	_, entityTotal, err := graphRowSearch(ctx, in.TenantID, in.DatasetID, []string{"id"}, entityCountFilter, nil, 0, 1, nil)
 	if err != nil {
 		return nil, err
 	}
 	relationCountFilter := map[string]interface{}{
-		"knowledge_graph_kwd": []string{"relation"},
-		"scope_kwd":           []string{"dataset"},
-		"compile_kwd":         []string{types.CanonicalCompilationKind(resolved)},
+		"type_kwd":    []string{"relation"},
+		"scope_kwd":   []string{"dataset"},
+		"compile_kwd": []string{types.CanonicalCompilationKind(resolved)},
 	}
 	_, relationTotal, err := graphRowSearch(ctx, in.TenantID, in.DatasetID, []string{"id"}, relationCountFilter, nil, 0, 1, nil)
 	if err != nil {
@@ -1034,7 +1034,7 @@ func (s *DatasetArtifactService) GetDatasetStructure(ctx context.Context, in Dat
 				"scope_kwd":                []string{"dataset"},
 				"compilation_template_ids": []string{tid},
 				"compile_kwd":              []string{types.CanonicalCompilationKind(resolved)},
-				"knowledge_graph_kwd":      []string{"entity"},
+				"type_kwd":                 []string{"entity"},
 			})
 			if err != nil {
 				return nil, err
@@ -1222,8 +1222,8 @@ func nameMatchesQuery(node StructureGraphNode, query string) bool {
 func (s *DatasetArtifactService) keywordSubgraph(ctx context.Context, tenantID, datasetID, documentID, keywords string, templateMeta map[string]map[string]interface{}, baseEntityCond map[string]interface{}) (map[string]interface{}, []StructureGraphNode, []StructureGraphRelation, error) {
 	if baseEntityCond == nil {
 		baseEntityCond = map[string]interface{}{
-			"doc_id":              []string{documentID},
-			"knowledge_graph_kwd": []string{"entity"},
+			"doc_id":   []string{documentID},
+			"type_kwd": []string{"entity"},
 		}
 	}
 	if templateMeta == nil {
@@ -1393,7 +1393,7 @@ func (s *DatasetArtifactService) keywordSubgraph(ctx context.Context, tenantID, 
 			terms := endpointTerms(matchedName)
 			for _, field := range []string{"from_entity_kwd", "to_entity_kwd"} {
 				cond := copyFilter(scope)
-				cond["knowledge_graph_kwd"] = []string{"relation"}
+				cond["type_kwd"] = []string{"relation"}
 				cond[field] = terms
 				relMap, _, err := graphRowSearch(ctx, tenantID, datasetID, graphRelationFields, cond, nil, 0, graphExpansionCap, nil)
 				if err != nil {
@@ -1441,7 +1441,7 @@ func (s *DatasetArtifactService) keywordSubgraph(ctx context.Context, tenantID, 
 		for len(ancestorFrontier) > 0 && len(relations) < graphExpansionCap {
 			nextFrontier := map[string]bool{}
 			cond := copyFilter(scope)
-			cond["knowledge_graph_kwd"] = []string{"relation"}
+			cond["type_kwd"] = []string{"relation"}
 			cond["to_entity_kwd"] = slices.Sorted(maps.Keys(ancestorFrontier))
 			relMap, _, err := graphRowSearch(ctx, tenantID, datasetID, graphRelationFields, cond, nil, 0, graphExpansionCap-len(relations), nil)
 			if err != nil {
@@ -1478,7 +1478,7 @@ func (s *DatasetArtifactService) keywordSubgraph(ctx context.Context, tenantID, 
 	entities := append([]StructureGraphNode{}, matchedNodes...)
 	if len(neighborNamesLower) > 0 {
 		cond := copyFilter(scope)
-		cond["knowledge_graph_kwd"] = []string{"entity"}
+		cond["type_kwd"] = []string{"entity"}
 		cond["name_kwd"] = slices.Sorted(maps.Keys(neighborNamesLower))
 		nbMap, _, err := graphRowSearch(ctx, tenantID, datasetID, graphEntityFields, cond, nil, 0, graphExpansionCap, nil)
 		if err != nil {

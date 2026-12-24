@@ -33,8 +33,8 @@ func TestBuildEntitySearchRequest_TextOnly(t *testing.T) {
 	if req == nil {
 		t.Fatal("expected non-nil request")
 	}
-	if req.Filter["knowledge_graph_kwd"] != "entity" {
-		t.Errorf("expected 'entity' filter, got %v", req.Filter["knowledge_graph_kwd"])
+	if req.Filter["type_kwd"] != "entity" {
+		t.Errorf("expected 'entity' filter, got %v", req.Filter["type_kwd"])
 	}
 	if req.Limit != 10 {
 		t.Errorf("expected limit 10, got %d", req.Limit)
@@ -85,8 +85,8 @@ func TestBuildEntitySearchRequest_Hybrid(t *testing.T) {
 
 func TestBuildEntityTypeSearchRequest_Basic(t *testing.T) {
 	req := buildEntityTypeSearchRequest([]string{"kb1"}, []string{"PERSON", "ORGANIZATION"}, 10)
-	if req.Filter["knowledge_graph_kwd"] != "entity" {
-		t.Errorf("expected 'entity' filter, got %v", req.Filter["knowledge_graph_kwd"])
+	if req.Filter["type_kwd"] != "entity" {
+		t.Errorf("expected 'entity' filter, got %v", req.Filter["type_kwd"])
 	}
 	filter, ok := req.Filter["entity_type_kwd"].([]interface{})
 	if !ok || len(filter) != 2 {
@@ -105,8 +105,8 @@ func TestBuildEntityTypeSearchRequest_EmptyTypes(t *testing.T) {
 
 func TestBuildRelationSearchRequest_Basic(t *testing.T) {
 	req := buildRelationSearchRequest([]string{"kb1"}, "test", nil, 10)
-	if req.Filter["knowledge_graph_kwd"] != "relation" {
-		t.Errorf("expected 'relation' filter, got %v", req.Filter["knowledge_graph_kwd"])
+	if req.Filter["type_kwd"] != "relation" {
+		t.Errorf("expected 'relation' filter, got %v", req.Filter["type_kwd"])
 	}
 }
 
@@ -133,8 +133,8 @@ func TestBuildRelationSearchRequest_Hybrid(t *testing.T) {
 
 func TestBuildCommunitySearchRequest_Basic(t *testing.T) {
 	req := buildCommunitySearchRequest([]string{"kb1"}, []string{"Elon Musk"}, 5)
-	if req.Filter["knowledge_graph_kwd"] != "community_report" {
-		t.Errorf("expected 'community_report' filter, got %v", req.Filter["knowledge_graph_kwd"])
+	if req.Filter["type_kwd"] != "community_report" {
+		t.Errorf("expected 'community_report' filter, got %v", req.Filter["type_kwd"])
 	}
 	if req.OrderBy == nil {
 		t.Error("expected OrderBy")
@@ -152,8 +152,8 @@ func TestBuildCommunitySearchRequest_EmptyNames(t *testing.T) {
 
 func TestBuildTypeSamplesSearchRequest(t *testing.T) {
 	req := buildTypeSamplesSearchRequest([]string{"kb1"})
-	if req.Filter["knowledge_graph_kwd"] != "ty2ents" {
-		t.Errorf("expected 'ty2ents' filter, got %v", req.Filter["knowledge_graph_kwd"])
+	if req.Filter["type_kwd"] != "ty2ents" {
+		t.Errorf("expected 'ty2ents' filter, got %v", req.Filter["type_kwd"])
 	}
 	if req.Limit != 10000 {
 		t.Errorf("expected 10000, got %d", req.Limit)
@@ -394,7 +394,7 @@ func TestBuildKGDenseExpr_EmptyQuestion(t *testing.T) {
 func TestSearchEntities_WithMock(t *testing.T) {
 	mock := &mockKGEngine{
 		searchFunc: func(ctx context.Context, req *types.SearchRequest) (*types.SearchResult, error) {
-			if req.Filter["knowledge_graph_kwd"] != "entity" {
+			if req.Filter["type_kwd"] != "entity" {
 				t.Error("expected entity filter")
 			}
 			return &types.SearchResult{

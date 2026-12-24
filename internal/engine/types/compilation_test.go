@@ -71,6 +71,17 @@ func TestCompilationFilterReadsMixedGenerations(t *testing.T) {
 		{"mind map type reads old value", map[string]any{"entity_type_kwd": "mind_map"}, map[string]any{"entity_type_kwd": "mindmap"}, true},
 		{"old mind map type reads new value", map[string]any{"entity_type_kwd": []string{"mindmap"}}, map[string]any{"entity_type_kwd": "mind_map"}, true},
 		{"mind map type excludes other types", map[string]any{"entity_type_kwd": []any{"mind_map"}}, map[string]any{"entity_type_kwd": "person"}, false},
+		{"graph type reads canonical field", map[string]any{"type_kwd": "entity"}, map[string]any{"type_kwd": "entity"}, true},
+		{"graph type reads legacy field", map[string]any{"type_kwd": "entity"}, map[string]any{"knowledge_graph_kwd": "entity"}, true},
+		{"legacy graph marker does not override canonical role", map[string]any{"type_kwd": "entity"}, map[string]any{"type_kwd": "entity", "knowledge_graph_kwd": "graph"}, true},
+		{"canonical role wins over legacy graph marker", map[string]any{"type_kwd": "graph"}, map[string]any{"type_kwd": "entity", "knowledge_graph_kwd": "graph"}, false},
+		{"legacy graph marker matches missing canonical role", map[string]any{"type_kwd": "graph"}, map[string]any{"knowledge_graph_kwd": "graph"}, true},
+		{"legacy graph marker matches blank canonical role", map[string]any{"type_kwd": "graph"}, map[string]any{"type_kwd": "", "knowledge_graph_kwd": "graph"}, true},
+		{"legacy key reads canonical field", map[string]any{"knowledge_graph_kwd": "entity"}, map[string]any{"type_kwd": "entity"}, true},
+		{"legacy key reads legacy field", map[string]any{"knowledge_graph_kwd": "entity"}, map[string]any{"knowledge_graph_kwd": "entity"}, true},
+		{"legacy key respects canonical role", map[string]any{"knowledge_graph_kwd": "community_report"}, map[string]any{"type_kwd": "community_report"}, true},
+		{"non-graph type has no legacy fallback", map[string]any{"type_kwd": "wiki_page"}, map[string]any{"knowledge_graph_kwd": "wiki_page"}, false},
+		{"graph role list reads mixed generations", map[string]any{"type_kwd": []string{"entity", "relation"}}, map[string]any{"knowledge_graph_kwd": "relation"}, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := matchesCompilationFilter(test.row, CompilationFilter(test.filter)); got != test.want {

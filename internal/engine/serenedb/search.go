@@ -193,7 +193,7 @@ func searchFilters(filter map[string]interface{}, kbIDs []string, scored, includ
 			cond["available_int"] = 1
 		}
 	}
-	return buildFilters(cond)
+	return buildChunkFilters(cond)
 }
 
 // branchLimit is the row cap for a single-mode query.

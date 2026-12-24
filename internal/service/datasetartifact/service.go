@@ -1665,8 +1665,9 @@ func setDifference(left, right map[string]struct{}) []string {
 }
 
 // DeleteDocumentGraph deletes the structure graph of a single document. It
-// covers both the current doc-scope entity/relation rows and the legacy
-// compiled_graph_kwd=graph blob written by the previous compiler generation.
+// covers the current doc-scope entity/relation rows (with the shared legacy
+// field fallback) and the legacy compiled_graph_kwd=graph blob written by the
+// previous compiler generation.
 func (s *DatasetArtifactService) DeleteDocumentGraph(ctx context.Context, tenantID, datasetID, documentID string) (int, error) {
 	docEngine := s.compiledSearchEngine()
 	if docEngine == nil {
@@ -1677,11 +1678,6 @@ func (s *DatasetArtifactService) DeleteDocumentGraph(ctx context.Context, tenant
 			"doc_id":    []string{documentID},
 			"scope_kwd": []string{"doc"},
 			"type_kwd":  []string{"entity", "relation"},
-		},
-		{
-			"doc_id":              []string{documentID},
-			"scope_kwd":           []string{"doc"},
-			"knowledge_graph_kwd": []string{"entity", "relation"},
 		},
 		{
 			"doc_id":             []string{documentID},

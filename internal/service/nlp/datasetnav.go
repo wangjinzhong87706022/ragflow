@@ -471,9 +471,8 @@ func chapterRowBudget(pageSize int) int {
 // type_kwd to nav_doc/nav_cluster, which would exclude the entity rows this read
 // exists for. Two filters pin the row shape instead:
 //
-//   - knowledge_graph_kwd=entity: the engines expand it to
-//     "type_kwd IN (...) OR knowledge_graph_kwd IN (...)", which catches both the
-//     current writer (type_kwd=entity) and rows from older writers.
+//   - type_kwd=entity: the shared filter expands it to read canonical
+//     type_kwd=entity rows and fall back to older knowledge_graph_kwd=entity rows.
 //   - scope_kwd=doc: the dataset-level merged structure rows are entities too,
 //     but their doc_id is the dataset, not a document, so they must not become
 //     chapter hits.
@@ -484,8 +483,8 @@ func chapterRowBudget(pageSize int) int {
 func (s *NavService) searchNavChapterDocs(ctx context.Context, tenantID, kbID, keywords string, limit int) (map[string][]string, error) {
 	rows, _, err := s.navSearch(ctx, tenantID, kbID,
 		map[string]interface{}{
-			"knowledge_graph_kwd": []string{"entity"},
-			"scope_kwd":           []string{"doc"},
+			"type_kwd":  []string{"entity"},
+			"scope_kwd": []string{"doc"},
 		},
 		[]string{"doc_id", "name_kwd"}, 0, limit, navKeywordExpressions(keywords))
 	if err != nil {

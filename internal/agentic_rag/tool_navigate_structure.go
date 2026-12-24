@@ -205,7 +205,7 @@ func (engineStructureReader) ReadStructure(ctx context.Context, tenantID, kbID, 
 		IndexNames:         IndexNamesFor(ctx, []string{kbID}),
 		KbIDs:              []string{kbID},
 		SelectFields:       []string{"content_with_weight", "compilation_template_kind_kwd", "type_kwd", "knowledge_graph_kwd"},
-		Filter:             map[string]interface{}{"doc_id": []string{docID}, "knowledge_graph_kwd": shapeKwds},
+		Filter:             map[string]interface{}{"doc_id": []string{docID}, "type_kwd": shapeKwds},
 		Limit:              3000,
 		IncludeUnavailable: true,
 	}

@@ -162,12 +162,27 @@ func TestKnowledgeGraphFilterSupportsCurrentAndLegacyRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "(`type_kwd` IN (?, ?) OR `knowledge_graph_kwd` IN (?, ?))"
-	if where != want {
-		t.Fatalf("graph filter = %q, want %q", where, want)
+	for _, fragment := range []string{
+		"`type_kwd` = ?", "`knowledge_graph_kwd` = ?",
+		"`type_kwd` IS NULL", "`type_kwd` IN (?)", " OR ",
+	} {
+		if !strings.Contains(where, fragment) {
+			t.Fatalf("graph filter = %q, missing %q", where, fragment)
+		}
 	}
-	if !reflect.DeepEqual(args, []interface{}{"entity", "relation", "entity", "relation"}) {
+	if !reflect.DeepEqual(args, []interface{}{"entity", "entity", "", "relation", "relation", ""}) {
 		t.Fatalf("graph filter args = %#v", args)
+	}
+
+	canonical, canonicalArgs, err := buildFilter(map[string]interface{}{"type_kwd": "graph"}, "chunk", chunkTableSchema{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(canonical, "`type_kwd` = ?") || !strings.Contains(canonical, "`knowledge_graph_kwd` = ?") {
+		t.Fatalf("canonical graph filter = %q", canonical)
+	}
+	if !reflect.DeepEqual(canonicalArgs, []interface{}{"graph", "graph", ""}) {
+		t.Fatalf("canonical graph filter args = %#v", canonicalArgs)
 	}
 }
 

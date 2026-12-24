@@ -25,6 +25,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"ragflow/internal/engine/types"
 )
 
 var placeholderRegex = regexp.MustCompile(`\$(\d+)`)
@@ -93,15 +95,42 @@ func buildFilter(condition map[string]interface{}, kind string, columns map[stri
 	if _, ok := condition["_id"]; ok {
 		return "", nil, fmt.Errorf("vastbase: _id is not a filterable column, use id")
 	}
+	if kind == "chunk" {
+		condition = types.CompilationFilter(condition)
+	}
+	return buildPredicate(condition, kind, columns)
+}
+
+func buildPredicate(condition map[string]interface{}, kind string, columns map[string]columnMeta) (string, []interface{}, error) {
 	filter := &filterBuilder{}
 	for _, rawKey := range slices.Sorted(maps.Keys(condition)) {
+		value := condition[rawKey]
+		if rawKey == "and" || rawKey == "or" {
+			children := types.FilterClauses(value)
+			if len(children) == 0 {
+				if rawKey == "or" {
+					filter.raw("1=0")
+				}
+				continue
+			}
+			parts := make([]string, 0, len(children))
+			for _, child := range children {
+				clause, args, err := buildPredicate(child, kind, columns)
+				if err != nil {
+					return "", nil, err
+				}
+				parts = append(parts, "("+shiftPlaceholders(clause, len(filter.args))+")")
+				filter.args = append(filter.args, args...)
+			}
+			filter.raw("(" + strings.Join(parts, " "+strings.ToUpper(rawKey)+" ") + ")")
+			continue
+		}
 		key := rawKey
 		if kind == "memory" {
 			key = mapMemoryField(key)
 		} else if kind == "skill" && key == "id" {
 			key = "skill_id"
 		}
-		value := condition[rawKey]
 		if isEmptyFilterValue(value) {
 			continue
 		}
@@ -124,25 +153,36 @@ func buildFilter(condition map[string]interface{}, kind string, columns map[stri
 			if !ok {
 				continue
 			}
-			column, ok := object["exists"].(string)
-			if !ok {
+			if column, isExists := object["exists"].(string); isExists && len(object) == 1 {
+				if kind == "memory" {
+					column = mapMemoryField(column)
+				}
+				meta, known := columns[column]
+				if !known {
+					// A column the table lacks is NULL on every row, so the
+					// must_not clause holds everywhere.
+					continue
+				}
+				quoted := quoteIdent(column)
+				if isTextColumn(meta.dataType) {
+					filter.raw("(" + quoted + " IS NULL OR " + quoted + " = '')")
+				} else {
+					filter.raw(quoted + " IS NULL")
+				}
 				continue
 			}
-			if kind == "memory" {
-				column = mapMemoryField(column)
+			clause, args, err := buildPredicate(object, kind, columns)
+			if err != nil {
+				return "", nil, err
 			}
-			meta, known := columns[column]
-			if !known {
-				// A column the table lacks is NULL on every row, so the
-				// must_not clause holds everywhere.
-				continue
+			if len(args) == 0 && (clause == "1=1" || clause == "1=0") {
+				if clause == "1=0" {
+					// The negated predicate holds on every row.
+					continue
+				}
 			}
-			quoted := quoteIdent(column)
-			if isTextColumn(meta.dataType) {
-				filter.raw("(" + quoted + " IS NULL OR " + quoted + " = '')")
-			} else {
-				filter.raw(quoted + " IS NULL")
-			}
+			filter.raw("(" + shiftPlaceholders(clause, len(filter.args)) + ") IS NOT TRUE")
+			filter.args = append(filter.args, args...)
 		case "metadata_filtering_conditions":
 			if err := filter.appendMetadataFilteringConditions(value); err != nil {
 				return "", nil, err

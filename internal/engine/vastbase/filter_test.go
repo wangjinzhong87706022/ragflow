@@ -352,3 +352,28 @@ func TestBuildFilterMetadataEmptyChecks(t *testing.T) {
 		t.Fatalf("empty filter = %q", sqlText)
 	}
 }
+
+func TestCompilationFilterReadsCanonicalAndLegacyGraphRows(t *testing.T) {
+	columns := testColumns()
+	columns["type_kwd"] = columnMeta{name: "type_kwd", dataType: "text"}
+	sqlText, args, err := buildFilter(map[string]interface{}{"type_kwd": "entity"}, "chunk", columns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fragment := range []string{"type_kwd", "knowledge_graph_kwd", `"type_kwd" IS NULL`} {
+		if !strings.Contains(sqlText, fragment) {
+			t.Fatalf("canonical filter = %q, missing %q", sqlText, fragment)
+		}
+	}
+	if !reflect.DeepEqual(args, []interface{}{"%###entity###%", "entity"}) {
+		t.Fatalf("canonical filter args = %#v", args)
+	}
+
+	legacySQL, legacyArgs, err := buildFilter(map[string]interface{}{"knowledge_graph_kwd": "entity"}, "chunk", testColumns())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(legacySQL, "knowledge_graph_kwd") || !reflect.DeepEqual(legacyArgs, []interface{}{"entity"}) {
+		t.Fatalf("legacy filter = %q args = %#v", legacySQL, legacyArgs)
+	}
+}

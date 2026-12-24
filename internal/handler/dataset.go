@@ -819,8 +819,8 @@ func (h *DatasetsHandler) GetKnowledgeGraph(c *gin.Context) {
 		Limit:        1,
 		SelectFields: []string{"content_with_weight", "type_kwd", "knowledge_graph_kwd"},
 		Filter: map[string]interface{}{
-			"kb_id":               []string{datasetID},
-			"knowledge_graph_kwd": []string{"graph"},
+			"kb_id":    []string{datasetID},
+			"type_kwd": []string{"graph"},
 		},
 	})
 	if err != nil {
@@ -1091,8 +1091,8 @@ func (h *DatasetsHandler) DeleteKnowledgeGraph(c *gin.Context) {
 
 	indexName := fmt.Sprintf("ragflow_%s", tenantID)
 	if _, err := docEngine.DeleteChunks(c.Request.Context(), map[string]interface{}{
-		"knowledge_graph_kwd": []interface{}{"graph", "subgraph", "entity", "relation", "community_report"},
-		"kb_id":               datasetID,
+		"type_kwd": []interface{}{"graph", "subgraph", "entity", "relation", "community_report"},
+		"kb_id":    datasetID,
 	}, indexName, datasetID); err != nil {
 		jsonInternalError(c, err)
 		return

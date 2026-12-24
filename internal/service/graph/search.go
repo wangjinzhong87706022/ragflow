@@ -135,7 +135,7 @@ func buildEntitySearchRequest(kbIDs []string, question string, dense *types.Matc
 		KbIDs:        kbIDs,
 		SelectFields: []string{"entity_kwd", "entity_type_kwd", "rank_flt", "content_with_weight", "n_hop_with_weight", "_score"},
 		Limit:        topN,
-		Filter:       map[string]interface{}{"knowledge_graph_kwd": "entity"},
+		Filter:       map[string]interface{}{"type_kwd": "entity"},
 	}
 	if question != "" {
 		textExpr := &types.MatchTextExpr{
@@ -154,7 +154,7 @@ func buildEntityTypeSearchRequest(kbIDs []string, typeKeywords []string, topN in
 		KbIDs:        kbIDs,
 		SelectFields: []string{"entity_kwd", "entity_type_kwd"},
 		Limit:        topN,
-		Filter:       map[string]interface{}{"knowledge_graph_kwd": "entity"},
+		Filter:       map[string]interface{}{"type_kwd": "entity"},
 	}
 	if len(typeKeywords) > 0 {
 		filters := make([]interface{}, len(typeKeywords))
@@ -172,7 +172,7 @@ func buildRelationSearchRequest(kbIDs []string, question string, dense *types.Ma
 		KbIDs:        kbIDs,
 		SelectFields: []string{"from_entity_kwd", "to_entity_kwd", "weight_int", "content_with_weight", "_score"},
 		Limit:        topN,
-		Filter:       map[string]interface{}{"knowledge_graph_kwd": "relation"},
+		Filter:       map[string]interface{}{"type_kwd": "relation"},
 	}
 	if question != "" {
 		textExpr := &types.MatchTextExpr{
@@ -191,7 +191,7 @@ func buildCommunitySearchRequest(kbIDs []string, entityNames []string, topN int)
 		KbIDs:        kbIDs,
 		SelectFields: []string{"docnm_kwd", "content_with_weight", "weight_flt", "entities_kwd"},
 		Limit:        topN,
-		Filter:       map[string]interface{}{"knowledge_graph_kwd": "community_report"},
+		Filter:       map[string]interface{}{"type_kwd": "community_report"},
 		OrderBy:      (&types.OrderByExpr{}).Desc("weight_flt"),
 	}
 	if len(entityNames) > 0 {
@@ -210,7 +210,7 @@ func buildTypeSamplesSearchRequest(kbIDs []string) *types.SearchRequest {
 		KbIDs:        kbIDs,
 		SelectFields: []string{"content_with_weight"},
 		Limit:        10000,
-		Filter:       map[string]interface{}{"knowledge_graph_kwd": "ty2ents"},
+		Filter:       map[string]interface{}{"type_kwd": "ty2ents"},
 	}
 }
 

@@ -199,7 +199,7 @@ func (p *Pipeline) searchEntities(ctx context.Context, entities []string) (map[s
 		KbIDs:        p.kbIDs,
 		SelectFields: []string{"entity_kwd", "entity_type_kwd", "rank_flt", "content_with_weight", "n_hop_with_weight"},
 		Limit:        50,
-		Filter:       map[string]interface{}{"knowledge_graph_kwd": "entity"},
+		Filter:       map[string]interface{}{"type_kwd": "entity"},
 	}
 	if len(entities) > 0 {
 		entsReq.MatchExprs = buildSearchExprs(ctx, p.embModel, &types.MatchTextExpr{
@@ -231,7 +231,7 @@ func (p *Pipeline) searchEntityTypes(ctx context.Context, typeKeywords []string)
 		KbIDs:        p.kbIDs,
 		SelectFields: []string{"entity_kwd", "entity_type_kwd"},
 		Limit:        10000,
-		Filter:       map[string]interface{}{"knowledge_graph_kwd": "entity"},
+		Filter:       map[string]interface{}{"type_kwd": "entity"},
 	}
 	if len(typeKeywords) > 0 {
 		typeFilters := make([]interface{}, len(typeKeywords))
@@ -261,7 +261,7 @@ func (p *Pipeline) searchRelations(ctx context.Context, entities []string) map[E
 		KbIDs:        p.kbIDs,
 		SelectFields: []string{"from_entity_kwd", "to_entity_kwd", "weight_int", "content_with_weight"},
 		Limit:        50,
-		Filter:       map[string]interface{}{"knowledge_graph_kwd": "relation"},
+		Filter:       map[string]interface{}{"type_kwd": "relation"},
 	}
 	if len(entities) > 0 {
 		relsReq.MatchExprs = buildSearchExprs(ctx, p.embModel, &types.MatchTextExpr{

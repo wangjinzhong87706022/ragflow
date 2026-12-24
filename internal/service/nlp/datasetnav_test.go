@@ -739,7 +739,7 @@ func TestNavService_ListClusters_SearchIncludesChapterHits(t *testing.T) {
 	// be excluded by the filter and never become a hit under doc "kb1".
 	var chapterReq *types.SearchRequest
 	for _, req := range eng.searches {
-		if req.Filter["knowledge_graph_kwd"] != nil {
+		if got, ok := req.Filter["type_kwd"].([]string); ok && len(got) == 1 && got[0] == "entity" {
 			chapterReq = req
 			break
 		}
@@ -873,7 +873,7 @@ func TestNavService_ListClusters_SearchChaptersDisabled(t *testing.T) {
 		t.Errorf("search total = %d, want 1", total)
 	}
 	for _, req := range eng.searches {
-		if req.Filter["knowledge_graph_kwd"] != nil {
+		if got, ok := req.Filter["type_kwd"].([]string); ok && len(got) == 1 && got[0] == "entity" {
 			t.Fatal("chapter search was issued although it is disabled")
 		}
 	}

@@ -316,7 +316,7 @@ func (e *serenedbEngine) UpdateChunks(ctx context.Context, condition, newValue m
 	if unknown := unrecognizedFilterKeys(cond); len(unknown) > 0 {
 		return fmt.Errorf("serenedb: refusing to update %s with unrecognized filter keys %v", tableName, unknown)
 	}
-	filters := buildFilters(cond)
+	filters := buildChunkFilters(cond)
 	if len(filters) == 0 {
 		return fmt.Errorf("serenedb: refusing to update %s without a filter", tableName)
 	}
@@ -391,7 +391,7 @@ func (e *serenedbEngine) DeleteChunks(ctx context.Context, condition map[string]
 	if unknown := unrecognizedFilterKeys(cond); len(unknown) > 0 {
 		return 0, fmt.Errorf("serenedb: refusing to delete from %s with unrecognized filter keys %v", tableName, unknown)
 	}
-	filters := buildFilters(cond)
+	filters := buildChunkFilters(cond)
 	if len(filters) == 0 {
 		return 0, nil
 	}

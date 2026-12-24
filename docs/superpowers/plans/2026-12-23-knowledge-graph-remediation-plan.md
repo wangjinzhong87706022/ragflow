@@ -76,4 +76,10 @@ bash build.sh --go
   - `PATH=/usr/local/go/bin:$PATH bash build.sh --test ./internal/router/...`
   - `PATH=/usr/local/go/bin:$PATH bash build.sh --test ./internal/engine/oceanbase/...`
 - [x] 构建验证：`PATH=/usr/local/go/bin:$PATH bash build.sh --go`，并执行产物 `--help` 验证启动。
+- [x] 统一图谱读写过滤字段（第二轮第 2 项）：
+  - 应用层图谱读取、合并、清理与删除过滤统一使用 canonical `type_kwd`（`writer.go`、`structure_graph.go`、`datasetartifact/service.go`、`knowledge_compiler_wiring.go`、`handler/dataset.go`、`agentic_rag/kg_service.go`、`tool_navigate_structure.go`、`service/graph/*`、`service/nlp/datasetnav.go`），保留读取时对历史 `knowledge_graph_kwd` 的字段回退与 `SelectFields` 兼容。
+  - `types.CompilationFilter` 统一将图谱类 `type_kwd` 与历史 `knowledge_graph_kwd` 重写为带 legacy 回退的 OR 分支，并递归处理 `and`/`or`/`must_not`；legacy 分支由 canonical 守卫（仅当 `type_kwd` 缺失或为空时生效），避免历史行 `knowledge_graph_kwd=graph` + `type_kwd=entity` 被误判为 graph blob。
+  - ES/OpenSearch/Infinity 移除引擎级 `knowledge_graph_kwd` 特判；OceanBase/SereneDB/Vastbase/OpenGauss 接入统一过滤语义并补齐嵌套 `and`/`or`/`must_not` 与 canonical 测试。
+  - 新增真实 ES 集成测试 `internal/engine/elasticsearch/graph_filter_integration_test.go`（`//go:build integration`）：建临时索引写入 canonical/legacy/空 `type_kwd`/冲突行，验证 `type_kwd` 读取同时覆盖新旧行且 canonical 优先，验证 `DeleteChunks` 通过 `type_kwd=entity` 同时清理 canonical 与 legacy 行且不影响其他数据集/关系/graph 行，测试结束删除临时索引。
+  - 针对性验证通过：`PATH=/usr/local/go/bin:$PATH bash build.sh --test ./internal/engine/types/... ./internal/engine/elasticsearch/... ./internal/engine/opensearch/... ./internal/engine/infinity/... ./internal/engine/oceanbase/... ./internal/engine/serenedb/... ./internal/engine/vastbase/... ./internal/engine/opengauss/... ./internal/ingestion/knowledge_compile/... ./internal/ingestion/task/... ./internal/service/datasetartifact/... ./internal/handler/... ./internal/agentic_rag/... ./internal/service/graph/... ./internal/service/nlp/...`；真实 ES 集成验证通过：`PATH=/usr/local/go/bin:$PATH ES_TEST=1 bash build.sh --test-integration-go -run TestGraphFilterReadsMixedGenerationsRealES ./internal/engine/elasticsearch/...`。
 - [ ] 后续迭代（本轮明确不扩展）：参考文档 §17 单文档旧贡献按变体撤回（当前重编译已替换 doc 层旧图并刷新 dataset 合并，但未按变体精确撤回该文档旧总图贡献）、`failed_chunks` 独立持久化表结构、§19-§39 其余语义质量规则。

@@ -23,6 +23,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"ragflow/internal/engine/types"
 )
 
 var esBoostRe = regexp.MustCompile(`\^[0-9.]+`)
@@ -95,17 +97,33 @@ const neverMatch = "1 = 0"
 // Callers that must not silently widen scope (DeleteChunks/UpdateChunks/
 // DeleteMetadata) reject conditions carrying unrecognized keys.
 func recognizedFilterKey(k string) bool {
-	return k == "exists" || k == "must_not" || isArrayColumn(k) || isKnownColumn(k)
+	return k == "exists" || k == "must_not" || k == "and" || k == "or" || isArrayColumn(k) || isKnownColumn(k)
 }
 
-// unrecognizedFilterKeys returns any condition keys buildFilters would drop.
+// unrecognizedFilterKeys returns any condition keys buildFilters would drop,
+// including keys nested under and/or/must_not groups.
 func unrecognizedFilterKeys(condition map[string]interface{}) []string {
 	var unknown []string
-	for k := range condition {
-		if !recognizedFilterKey(k) {
-			unknown = append(unknown, k)
+	var walk func(map[string]interface{})
+	walk = func(c map[string]interface{}) {
+		for k, v := range c {
+			if !recognizedFilterKey(k) {
+				unknown = append(unknown, k)
+				continue
+			}
+			switch k {
+			case "and", "or":
+				for _, child := range types.FilterClauses(v) {
+					walk(child)
+				}
+			case "must_not":
+				if child, ok := v.(map[string]interface{}); ok {
+					walk(child)
+				}
+			}
 		}
 	}
+	walk(condition)
 	return unknown
 }
 
@@ -118,6 +136,12 @@ func inList(column string, vals []interface{}) string {
 		parts = append(parts, escapeLiteral(x))
 	}
 	return fmt.Sprintf("%s IN (%s)", column, strings.Join(parts, ", "))
+}
+
+// buildChunkFilters applies the shared mixed-generation field rewrites before
+// translating a chunk filter into SQL predicates.
+func buildChunkFilters(condition map[string]interface{}) []string {
+	return buildFilters(types.CompilationFilter(condition))
 }
 
 func buildFilters(condition map[string]interface{}) []string {
@@ -136,30 +160,34 @@ func buildFilters(condition map[string]interface{}) []string {
 					filters = append(filters, col+" IS NOT NULL")
 				}
 			}
+		case k == "and" || k == "or":
+			clauses := types.FilterClauses(v)
+			if len(clauses) == 0 {
+				if k == "or" {
+					filters = append(filters, neverMatch)
+				}
+				continue
+			}
+			parts := make([]string, 0, len(clauses))
+			for _, child := range clauses {
+				parts = append(parts, "("+filtersExpr(buildFilters(child))+")")
+			}
+			filters = append(filters, "("+strings.Join(parts, " "+strings.ToUpper(k)+" ")+")")
 		case k == "must_not":
 			if mn, ok := v.(map[string]interface{}); ok {
-				if ex, ok := mn["exists"]; ok {
+				if ex, hasExists := mn["exists"]; hasExists && len(mn) == 1 {
 					if col, ok := asString(ex); ok {
 						if _, known := columnDDL[col]; known {
 							filters = append(filters, col+" IS NULL")
 						}
 					}
+					continue
+				}
+				childFilters := buildFilters(mn)
+				if len(childFilters) > 0 {
+					filters = append(filters, "NOT ("+filtersExpr(childFilters)+")")
 				}
 			}
-		case k == "knowledge_graph_kwd":
-			var values []interface{}
-			switch list := v.(type) {
-			case []interface{}:
-				values = list
-			case []string:
-				values = make([]interface{}, len(list))
-				for i := range list {
-					values[i] = list[i]
-				}
-			default:
-				values = []interface{}{v}
-			}
-			filters = append(filters, "("+inList("type_kwd", values)+" OR "+inList("knowledge_graph_kwd", values)+")")
 		case isArrayColumn(k):
 			vals := toStringSlice(v)
 			if len(vals) == 0 {

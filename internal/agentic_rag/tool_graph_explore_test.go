@@ -396,7 +396,7 @@ type kgOutlineFakeEngine struct {
 }
 
 func (e *kgOutlineFakeEngine) Search(_ context.Context, req *enginetypes.SearchRequest) (*enginetypes.SearchResult, error) {
-	kind, _ := req.Filter["knowledge_graph_kwd"].(string)
+	kind, _ := req.Filter["type_kwd"].(string)
 	e.reads = append(e.reads, kind)
 	if e.searchErr != nil {
 		return nil, e.searchErr

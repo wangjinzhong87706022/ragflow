@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+
+	"ragflow/internal/engine/types"
 )
 
 // chunkFilterUsesExtra takes a nil schema when the caller is deciding whether
@@ -34,8 +36,19 @@ func chunkFilterUsesExtra(condition map[string]interface{}, tableColumns map[str
 		case "exists":
 			key, _ = value.(string)
 		case "must_not":
-			object, _ := value.(map[string]interface{})
-			key, _ = object["exists"].(string)
+			if object, ok := value.(map[string]interface{}); ok {
+				if chunkFilterUsesExtra(object, tableColumns) {
+					return true
+				}
+			}
+			continue
+		case "and", "or":
+			for _, child := range types.FilterClauses(value) {
+				if chunkFilterUsesExtra(child, tableColumns) {
+					return true
+				}
+			}
+			continue
 		}
 		key = mapChunkField(key)
 		if isOptionalChunkColumn(key) && !tableColumns[key] {
@@ -80,10 +93,47 @@ func (schema chunkTableSchema) filterColumn(kind, column string, valueComparison
 }
 
 func buildFilter(condition map[string]interface{}, kind string, schema chunkTableSchema) (string, []interface{}, error) {
-	valid := validColumns(kind)
+	if kind == "chunk" {
+		condition = types.CompilationFilter(condition)
+	}
+	parts, args, err := buildFilterClauses(condition, kind, schema, validColumns(kind))
+	if err != nil {
+		return "", nil, err
+	}
+	if len(parts) == 0 {
+		return "1=1", args, nil
+	}
+	return strings.Join(parts, " AND "), args, nil
+}
+
+func buildFilterClauses(condition map[string]interface{}, kind string, schema chunkTableSchema, valid map[string]bool) ([]string, []interface{}, error) {
 	parts := make([]string, 0, len(condition))
 	args := make([]interface{}, 0, len(condition))
 	for rawKey, value := range condition {
+		if rawKey == "and" || rawKey == "or" {
+			children := types.FilterClauses(value)
+			if len(children) == 0 {
+				if rawKey == "or" {
+					parts = append(parts, "1=0")
+				}
+				continue
+			}
+			group := make([]string, 0, len(children))
+			for _, child := range children {
+				childParts, childArgs, err := buildFilterClauses(child, kind, schema, valid)
+				if err != nil {
+					return nil, nil, err
+				}
+				clause := "1=1"
+				if len(childParts) > 0 {
+					clause = strings.Join(childParts, " AND ")
+				}
+				group = append(group, "("+clause+")")
+				args = append(args, childArgs...)
+			}
+			parts = append(parts, "("+strings.Join(group, " "+strings.ToUpper(rawKey)+" ")+")")
+			continue
+		}
 		key := rawKey
 		if kind == "memory" {
 			key = mapMemoryField(key)
@@ -121,50 +171,42 @@ func buildFilter(condition map[string]interface{}, kind string, schema chunkTabl
 			if !ok {
 				continue
 			}
-			column, ok := object["exists"].(string)
-			if !ok {
+			if len(object) == 1 {
+				if rawColumn, ok := object["exists"].(string); ok {
+					column := rawColumn
+					if kind == "memory" {
+						column = mapMemoryField(column)
+					} else if kind == "chunk" {
+						column = mapChunkField(column)
+					}
+					if valid[column] {
+						parts = append(parts, schema.filterColumn(kind, column, false)+" IS NULL")
+					}
+					continue
+				}
+			}
+			childParts, childArgs, err := buildFilterClauses(object, kind, schema, valid)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(childParts) == 0 {
 				continue
 			}
-			if kind == "memory" {
-				column = mapMemoryField(column)
-			} else if kind == "chunk" {
-				column = mapChunkField(column)
+			clause := strings.Join(childParts, " AND ")
+			if len(childParts) > 1 {
+				clause = "(" + clause + ")"
 			}
-			if valid[column] {
-				parts = append(parts, schema.filterColumn(kind, column, false)+" IS NULL")
-			}
+			parts = append(parts, "NOT ("+clause+")")
+			args = append(args, childArgs...)
 		case "metadata_filtering_conditions":
 			part, partArgs, err := buildMetadataFilter(value)
 			if err != nil {
-				return "", nil, err
+				return nil, nil, err
 			}
 			if part != "" {
 				parts = append(parts, part)
 				args = append(args, partArgs...)
 			}
-		case "knowledge_graph_kwd":
-			if kind != "chunk" {
-				continue
-			}
-			values, isSlice := interfaceSlice(value)
-			if !isSlice {
-				values = []interface{}{value}
-			}
-			if len(values) == 0 {
-				continue
-			}
-			placeholders := make([]string, len(values))
-			for i := range values {
-				placeholders[i] = "?"
-			}
-			predicate := "= ?"
-			if len(values) > 1 {
-				predicate = "IN (" + strings.Join(placeholders, ", ") + ")"
-			}
-			parts = append(parts, fmt.Sprintf("(%s %s OR %s %s)",
-				quoteIdentifier("type_kwd"), predicate, quoteIdentifier("knowledge_graph_kwd"), predicate))
-			args = append(args, values...)
-			args = append(args, values...)
 		default:
 			if !valid[key] {
 				continue
@@ -179,7 +221,7 @@ func buildFilter(condition map[string]interface{}, kind string, schema chunkTabl
 					if chunkFieldInExtra(key, schema.columns) {
 						text, ok := item.(string)
 						if !ok {
-							return "", nil, fmt.Errorf("filter %s requires string array elements", key)
+							return nil, nil, fmt.Errorf("filter %s requires string array elements", key)
 						}
 						encoded, _ := json.Marshal(text)
 						extracted := chunkExtraExtract(key)
@@ -215,10 +257,7 @@ func buildFilter(condition map[string]interface{}, kind string, schema chunkTabl
 			}
 		}
 	}
-	if len(parts) == 0 {
-		return "1=1", args, nil
-	}
-	return strings.Join(parts, " AND "), args, nil
+	return parts, args, nil
 }
 
 func buildMetadataFilter(raw interface{}) (string, []interface{}, error) {

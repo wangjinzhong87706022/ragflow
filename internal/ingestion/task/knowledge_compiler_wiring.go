@@ -620,11 +620,6 @@ func deleteStaleDocumentGraphRows(ctx context.Context, tenantID, datasetID, docu
 			"type_kwd":  []string{"entity", "relation"},
 		},
 		{
-			"doc_id":              []string{documentID},
-			"scope_kwd":           []string{"doc"},
-			"knowledge_graph_kwd": []string{"entity", "relation"},
-		},
-		{
 			"doc_id":             []string{documentID},
 			"compiled_graph_kwd": []string{"graph"},
 		},

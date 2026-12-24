@@ -118,9 +118,6 @@ func prepareFilterGroups(condition map[string]any, kind string) (map[string]any,
 			if err != nil {
 				return nil, err
 			}
-			if kind == "chunk" {
-				child = types.CompilationFilter(child)
-			}
 			prepared[key] = child
 		case "exists":
 			if _, ok := value.(string); !ok {

@@ -401,7 +401,7 @@ func (a *KgAdapter) seedSearch(ctx context.Context, kbID string, docs []string, 
 // (which disables the tool) or a transient backend failure (which must not), and
 // a swallowed error would silently turn the latter into the former.
 func (a *KgAdapter) graphRowsExist(ctx context.Context, kbID string, docs []string, scopeKwd string) (bool, error) {
-	condition := map[string]interface{}{"knowledge_graph_kwd": "entity"}
+	condition := map[string]interface{}{"type_kwd": "entity"}
 	if scopeKwd != "" {
 		condition["scope_kwd"] = scopeKwd
 	}
@@ -424,7 +424,7 @@ func (a *KgAdapter) graphRowsExist(ctx context.Context, kbID string, docs []stri
 
 // kgSearchRaw is the low-level KG row search over one dataset.
 func (a *KgAdapter) kgSearchRaw(ctx context.Context, kbID string, docs []string, kind, scopeKwd string, extra map[string]interface{}, matchExprs []interface{}, orderDesc string, limit int) []map[string]interface{} {
-	condition := map[string]interface{}{"knowledge_graph_kwd": kind}
+	condition := map[string]interface{}{"type_kwd": kind}
 	if scopeKwd != "" {
 		condition["scope_kwd"] = scopeKwd
 	}

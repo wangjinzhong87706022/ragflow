@@ -19,6 +19,7 @@ package opengauss
 import (
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -69,5 +70,33 @@ func TestOpenGaussNestedFilterBindings(t *testing.T) {
 	condition["or"] = []any{map[string]any{"doc_id": "d"}, true}
 	if _, _, err := e.buildFilter(condition, "chunk", testColumns()); err == nil {
 		t.Fatal("accepted malformed group")
+	}
+}
+
+func TestCompilationFilterReadsCanonicalAndLegacyGraphRows(t *testing.T) {
+	e := Engine{}
+	columns := testColumns()
+	columns["type_kwd"] = columnMeta{name: "type_kwd", dataType: "text"}
+	sqlText, args, err := e.buildFilter(map[string]any{"type_kwd": "entity"}, "chunk", columns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fragment := range []string{"type_kwd", "knowledge_graph_kwd", "IS NOT TRUE"} {
+		if !strings.Contains(sqlText, fragment) {
+			t.Fatalf("canonical filter = %q, missing %q", sqlText, fragment)
+		}
+	}
+	if !reflect.DeepEqual(args, []any{"entity", "entity"}) {
+		t.Fatalf("canonical filter args = %#v", args)
+	}
+
+	// A table that predates type_kwd still resolves legacy rows through
+	// knowledge_graph_kwd.
+	legacySQL, legacyArgs, err := e.buildFilter(map[string]any{"knowledge_graph_kwd": "entity"}, "chunk", testColumns())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(legacySQL, "knowledge_graph_kwd") || !slices.Contains(legacyArgs, "entity") {
+		t.Fatalf("legacy filter = %q args = %#v", legacySQL, legacyArgs)
 	}
 }

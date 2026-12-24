@@ -61,7 +61,7 @@ func searchTypeSamples(ctx context.Context, docEngine engine.DocEngine, idxnms [
 		KbIDs:        kbIDs,
 		SelectFields: []string{"content_with_weight"},
 		Limit:        10000,
-		Filter:       map[string]interface{}{"knowledge_graph_kwd": "ty2ents"},
+		Filter:       map[string]interface{}{"type_kwd": "ty2ents"},
 	}
 	result, err := docEngine.Search(ctx, req)
 	if err != nil {
@@ -98,7 +98,7 @@ func searchCommunityContent(ctx context.Context, docEngine engine.DocEngine, idx
 		KbIDs:        kbIDs,
 		SelectFields: []string{"docnm_kwd", "content_with_weight", "weight_flt", "entities_kwd"},
 		Limit:        topN,
-		Filter:       map[string]interface{}{"knowledge_graph_kwd": "community_report"},
+		Filter:       map[string]interface{}{"type_kwd": "community_report"},
 		OrderBy:      (&types.OrderByExpr{}).Desc("weight_flt"),
 	}
 	if len(entityNames) > 0 {

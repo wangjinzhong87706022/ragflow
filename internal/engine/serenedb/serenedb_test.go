@@ -76,11 +76,23 @@ func TestBuildFiltersArrayUsesListContains(t *testing.T) {
 }
 
 func TestBuildFiltersKnowledgeGraphCompatibility(t *testing.T) {
-	got := buildFilters(map[string]interface{}{"knowledge_graph_kwd": []string{"entity", "relation"}})
-	want := "(type_kwd IN ('entity', 'relation') OR knowledge_graph_kwd IN ('entity', 'relation'))"
-	if len(got) != 1 || got[0] != want {
-		t.Fatalf("graph filter = %v, want %q", got, want)
+	got := buildChunkFilters(map[string]interface{}{"knowledge_graph_kwd": []string{"entity", "relation"}})
+	if len(got) != 1 {
+		t.Fatalf("graph filter = %v", got)
 	}
+	for _, fragment := range []string{
+		"type_kwd = 'entity'", "type_kwd = 'relation'",
+		"knowledge_graph_kwd = 'entity'", "knowledge_graph_kwd = 'relation'",
+		"type_kwd IS NULL", "type_kwd IN ('')", " OR ",
+	} {
+		mustContain(t, got[0], fragment)
+	}
+	canonical := buildChunkFilters(map[string]interface{}{"type_kwd": "graph"})
+	if len(canonical) != 1 {
+		t.Fatalf("canonical graph filter = %v", canonical)
+	}
+	mustContain(t, canonical[0], "type_kwd = 'graph'")
+	mustContain(t, canonical[0], "knowledge_graph_kwd = 'graph'")
 }
 
 func TestBuildFiltersScalarAndIn(t *testing.T) {
