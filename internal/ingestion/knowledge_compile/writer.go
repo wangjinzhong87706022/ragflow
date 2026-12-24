@@ -61,10 +61,12 @@ type Writer interface {
 	ProjectWikiGraph(ctx context.Context, tenant, kb string) error
 	// DropWikiGraph deletes every wiki_entity / wiki_relation row for the dataset.
 	DropWikiGraph(ctx context.Context, tenant, kb string) error
-	// WriteMergedStructure writes the dataset-level structure merged rows
-	// (scope_kwd="dataset") for a KB, one row per (name, type) bucket, carrying
-	// the folded descriptions and the union of source docs/chunks (G1/G4).
-	WriteMergedStructure(ctx context.Context, tenant, kb string, buckets []StructureBucket) error
+	// WriteMergedStructure reconciles the dataset-level structure rows
+	// (scope_kwd="dataset") touched by the batch. New buckets are merged with
+	// other source documents' current document-level rows; contributions of the
+	// affected documents/variants that the new subgraph no longer supports are
+	// retracted (G1/G4).
+	WriteMergedStructure(ctx context.Context, tenant, kb string, buckets []StructureBucket, scope StructureMergeScope) error
 	// DeleteStructureForDocs removes dataset-level structure rows (scope_kwd=
 	// "dataset", compile_kwd="structure") that reference a deleted doc and no
 	// longer have any remaining source doc (G3 ghost cleanup). Rows that still
@@ -134,6 +136,14 @@ type StructureBucket struct {
 	// write and WriteMergedStructure stamps now.
 	CreateTime      string
 	CreateTimestamp float64
+}
+
+// StructureMergeScope identifies the documents whose previous dataset-level
+// structure contribution is being replaced, and which variants were rebuilt.
+// An empty variant list means every structure/mindmap variant of the document
+// is in scope; an empty AffectedDocs map leaves unrelated rows untouched.
+type StructureMergeScope struct {
+	AffectedDocs map[string][]string
 }
 
 // engineWriter persists dataset-level merged products through the injected
@@ -516,15 +526,16 @@ func (w engineWriter) WriteMerged(ctx context.Context, tenant, kb string, produc
 	return nil
 }
 
-// WriteMergedStructure writes the dataset-level structure merged rows for a KB
-// (G1/G4). Each StructureBucket is a scope_kwd="dataset" row with a stable
-// dataset-level id keyed on (template, name, raw compile kind), the folded
-// description, the union of source docs/chunks, and the bucket vector. Rows are
-// available_int=1 so the dataset-level structure index is searchable; the raw
-// compile kind (timeline/graph/mindmap) is stamped on compile_kwd and the
-// entity/relation discriminator on type_kwd.
-func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb string, buckets []StructureBucket) error {
-	if len(buckets) == 0 {
+// WriteMergedStructure reconciles the dataset-level structure rows touched by
+// a batch. A document's new subgraph replaces that document's previous
+// contribution; entities/relations only it contributed are deleted, while
+// shared rows are recomputed from the other documents' current document-level
+// rows. When another source document has no document-level row left for an
+// identity, its source id stays on the dataset row and the old dataset
+// description is preserved so the shared node is not degraded to one document's
+// extraction. Rows this batch does not touch are left verbatim.
+func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb string, buckets []StructureBucket, scope StructureMergeScope) error {
+	if len(buckets) == 0 && len(scope.AffectedDocs) == 0 {
 		return nil
 	}
 	if !w.datasetStructureSupported() {
@@ -536,292 +547,877 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 	eng := w.eng
 	baseName := fmt.Sprintf("ragflow_%s", tenant)
 	now := time.Now()
-	staleIDs, err := mergeExistingStructureBuckets(ctx, eng, baseName, tenant, kb, buckets)
+	results, deleteIDs, err := planStructureMerge(ctx, eng, baseName, tenant, kb, buckets, scope)
 	if err != nil {
 		return err
 	}
-	tok, err := w.datasetTokenizer(ctx, kb)
-	if err != nil {
-		return err
-	}
-	rows := make([]map[string]interface{}, 0, len(buckets))
-	for _, b := range buckets {
-		if !structureBucketWritable(b) {
-			continue
-		}
-		desc := strings.TrimSpace(b.Description)
-		template := structureTemplateIdentity(b.TemplateID, b.TemplateKind)
-		bid := datasetLevelStructureID(tenant, kb, template, b.Name, b.Type, b.CompileKwd, b.RelationType)
-		ckwd := b.CompileKwd
-		if ckwd == "" {
-			ckwd = compileKwdStructure
-		}
-		// content_with_weight is a JSON payload, matching (and the existing
-		// wiki projection writer below): the structured fields (from/to/type for
-		// relations, name/type for entities) live INSIDE the payload, while
-		// from/to are also copied to from_entity_kwd/to_entity_kwd top-level
-		// columns for filtering. There is NO relation_type_kwd column — the
-		// relation type is carried only in the payload, exactly as does
-		var payloadMap map[string]any
-		if b.FromEntity != "" || b.ToEntity != "" {
-			relType := b.RelationType
-			if relType == "" {
-				relType = "related"
-			}
-			payloadMap = map[string]any{
-				"from":        b.FromEntity,
-				"to":          b.ToEntity,
-				"type":        relType,
-				"description": desc,
-			}
-		} else {
-			typ := b.Type
-			if typ == "" {
-				typ = "other"
-			}
-			payloadMap = map[string]any{
-				"name":        b.Name,
-				"type":        typ,
-				"description": desc,
-			}
-			if len(b.MentionByDoc) > 0 {
-				payloadMap["source_doc_mention_counts"] = b.MentionByDoc
-			}
-		}
-		payloadBytes, err := json.Marshal(payloadMap)
+	var rows []map[string]interface{}
+	if len(results) > 0 {
+		tok, err := w.datasetTokenizer(ctx, kb)
 		if err != nil {
 			return err
 		}
-		payload := string(payloadBytes)
-		contentLTKS, contentSMLTKS := tokenizeWikiGraphContent(tok, "", kccommon.PayloadDescription(payloadMap, nil))
-		createTime, createTS := structureBucketCreateTime(b, now)
-		row := map[string]interface{}{
-			// Stable dataset-level id keyed by the template-scoped entity name or
-			// relation identity plus the raw compile kind.
-			"id":                   bid,
-			"doc_id":               kb,
-			"kb_id":                kb,
-			"available_int":        1,
-			"compile_kwd":          types.CanonicalCompilationKind(kccommon.FirstNonEmpty(b.TemplateKind, ckwd)),
-			"scope_kwd":            "dataset",
-			"content_with_weight":  payload,
-			"content_ltks":         contentLTKS,
-			"content_sm_ltks":      contentSMLTKS,
-			"source_doc_ids":       b.SourceDocIDs,
-			"source_chunk_ids":     b.SourceChunkIDs,
-			"create_time":          createTime,
-			"create_timestamp_flt": createTS,
-			"update_time":          now.Format("2006-01-02 15:04:05"),
-		}
-		if b.TemplateID != "" {
-			row["compilation_template_ids"] = []string{b.TemplateID}
-		}
-		if b.Confidence != "" {
-			row["graph_confidence_kwd"] = b.Confidence
-		}
-		if b.FromEntity != "" || b.ToEntity != "" {
-			// relation row: carries from/to entities; kind=relation, no name_kwd.
-			row["type_kwd"] = "relation"
-			row["from_entity_kwd"] = b.FromEntity
-			row["to_entity_kwd"] = b.ToEntity
-		} else {
-			row["type_kwd"] = "entity"
-			row["name_kwd"] = strings.ToLower(b.Name)
-			row["entity_type_kwd"] = b.Type
-			mentionCount := b.MentionCount
-			if len(b.MentionByDoc) > 0 {
-				mentionCount = 0
-				for _, n := range b.MentionByDoc {
-					mentionCount += n
+		rows = make([]map[string]interface{}, 0, len(results))
+		for _, b := range results {
+			if !structureBucketWritable(b) {
+				continue
+			}
+			desc := strings.TrimSpace(b.Description)
+			template := structureTemplateIdentity(b.TemplateID, b.TemplateKind)
+			bid := datasetLevelStructureID(tenant, kb, template, b.Name, b.Type, b.CompileKwd, b.RelationType)
+			ckwd := b.CompileKwd
+			if ckwd == "" {
+				ckwd = compileKwdStructure
+			}
+			// content_with_weight is a JSON payload. Structured fields (from/to/type
+			// for relations, name/type for entities) live inside the payload, while
+			// from/to are also copied to top-level keyword columns for filtering.
+			var payloadMap map[string]any
+			if b.FromEntity != "" || b.ToEntity != "" {
+				relType := b.RelationType
+				if relType == "" {
+					relType = "related"
+				}
+				payloadMap = map[string]any{
+					"from":        b.FromEntity,
+					"to":          b.ToEntity,
+					"type":        relType,
+					"description": desc,
+				}
+			} else {
+				typ := b.Type
+				if typ == "" {
+					typ = "other"
+				}
+				payloadMap = map[string]any{
+					"name":        b.Name,
+					"type":        typ,
+					"description": desc,
+				}
+				if len(b.MentionByDoc) > 0 {
+					payloadMap["source_doc_mention_counts"] = b.MentionByDoc
 				}
 			}
-			if mentionCount > 0 {
-				row["mention_count_int"] = mentionCount
+			if b.Confidence != "" {
+				payloadMap["confidence"] = b.Confidence
 			}
+			payloadBytes, err := json.Marshal(payloadMap)
+			if err != nil {
+				return err
+			}
+			payload := string(payloadBytes)
+			contentLTKS, contentSMLTKS := tokenizeWikiGraphContent(tok, "", kccommon.PayloadDescription(payloadMap, nil))
+			createTime, createTS := structureBucketCreateTime(b, now)
+			row := map[string]interface{}{
+				"id":                   bid,
+				"doc_id":               kb,
+				"kb_id":                kb,
+				"available_int":        1,
+				"compile_kwd":          types.CanonicalCompilationKind(kccommon.FirstNonEmpty(b.TemplateKind, ckwd)),
+				"scope_kwd":            "dataset",
+				"content_with_weight":  payload,
+				"content_ltks":         contentLTKS,
+				"content_sm_ltks":      contentSMLTKS,
+				"source_doc_ids":       b.SourceDocIDs,
+				"source_chunk_ids":     b.SourceChunkIDs,
+				"create_time":          createTime,
+				"create_timestamp_flt": createTS,
+				"update_time":          now.Format("2006-01-02 15:04:05"),
+			}
+			if b.TemplateID != "" {
+				row["compilation_template_ids"] = []string{b.TemplateID}
+			}
+			if b.Confidence != "" {
+				row["graph_confidence_kwd"] = b.Confidence
+			}
+			if b.FromEntity != "" || b.ToEntity != "" {
+				row["type_kwd"] = "relation"
+				row["from_entity_kwd"] = b.FromEntity
+				row["to_entity_kwd"] = b.ToEntity
+			} else {
+				row["type_kwd"] = "entity"
+				row["name_kwd"] = strings.ToLower(b.Name)
+				row["entity_type_kwd"] = b.Type
+				mentionCount := b.MentionCount
+				if len(b.MentionByDoc) > 0 {
+					mentionCount = 0
+					for _, n := range b.MentionByDoc {
+						mentionCount += n
+					}
+				}
+				if mentionCount > 0 {
+					row["mention_count_int"] = mentionCount
+				}
+			}
+			if len(b.Vector) > 0 {
+				row[common.VectorColumnName(len(b.Vector))] = f32ToF64Slice(b.Vector)
+			}
+			rows = append(rows, row)
 		}
-		if len(b.Vector) > 0 {
-			row[common.VectorColumnName(len(b.Vector))] = f32ToF64Slice(b.Vector)
+		// Write one kg_build_meta marker per raw compile kind present in the
+		// reconciled result set.
+		seenKwd := map[string]bool{}
+		for _, b := range results {
+			ckwd := b.CompileKwd
+			if ckwd == "" {
+				ckwd = compileKwdStructure
+			}
+			if seenKwd[ckwd] {
+				continue
+			}
+			seenKwd[ckwd] = true
+			metaRow := map[string]interface{}{
+				"id":                   "dataset_build_meta_" + hashStr(tenant+"\x00"+kb+"\x00"+ckwd),
+				"doc_id":               kb,
+				"kb_id":                kb,
+				"available_int":        0,
+				"compile_kwd":          types.CanonicalCompilationKind(kccommon.FirstNonEmpty(b.TemplateKind, ckwd)),
+				"scope_kwd":            "dataset",
+				"type_kwd":             "kg_build_meta",
+				"create_time":          now.Format("2006-01-02 15:04:05"),
+				"create_timestamp_flt": float64(now.Unix()),
+				"update_time":          now.Format("2006-01-02 15:04:05"),
+			}
+			if b.TemplateID != "" {
+				metaRow["compilation_template_ids"] = []string{b.TemplateID}
+			}
+			rows = append(rows, metaRow)
 		}
-		rows = append(rows, row)
 	}
-	// Write one kg_build_meta build-marker row per raw compile kind (the bucket
-	// model is keyed by raw kind; template-id granularity is a follow-up when the
-	// bucket key gains a template dimension). The marker is available_int=0 and
-	// carries create_timestamp_flt as its timestamp (build_timestamp_flt is a
-	// _META_ROW_KWD legacy field NOT present in the Infinity/ES/OS schemas
-	// so writing it would fail with an undefined-column error — see review). It is
-	// a write/delete-side marker — GET discovery does NOT read it (it scans
-	// type_kwd=["entity"] rows instead, per §6).
-	seenKwd := map[string]bool{}
-	for _, b := range buckets {
-		ckwd := b.CompileKwd
-		if ckwd == "" {
-			ckwd = compileKwdStructure
+	writtenIDs := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if id, _ := row["id"].(string); id != "" {
+			writtenIDs[id] = true
 		}
-		if seenKwd[ckwd] {
+	}
+	keptDeletes := make([]string, 0, len(deleteIDs))
+	for _, id := range deleteIDs {
+		if id == "" || writtenIDs[id] {
 			continue
 		}
-		seenKwd[ckwd] = true
-		metaRow := map[string]interface{}{
-			"id":                   "dataset_build_meta_" + hashStr(tenant+"\x00"+kb+"\x00"+ckwd),
-			"doc_id":               kb,
-			"kb_id":                kb,
-			"available_int":        0,
-			"compile_kwd":          types.CanonicalCompilationKind(kccommon.FirstNonEmpty(b.TemplateKind, ckwd)),
-			"scope_kwd":            "dataset",
-			"type_kwd":             "kg_build_meta",
-			"create_time":          now.Format("2006-01-02 15:04:05"),
-			"create_timestamp_flt": float64(now.Unix()),
-			"update_time":          now.Format("2006-01-02 15:04:05"),
-		}
-		// compilation_template_ids is already part of the shared chunk schema;
-		// recording it on the build marker makes the build traceable to the
-		// template that produced it.
-		if b.TemplateID != "" {
-			metaRow["compilation_template_ids"] = []string{b.TemplateID}
-		}
-		rows = append(rows, metaRow)
+		keptDeletes = append(keptDeletes, id)
 	}
-	if len(rows) == 0 {
-		return nil
-	}
-	// Insert in bounded batches, matching writeMergedBatchSize.
-	jobs := make([]CompilerJob, 0, (len(rows)+writeMergedBatchSize-1)/writeMergedBatchSize)
-	for start := 0; start < len(rows); start += writeMergedBatchSize {
-		end := start + writeMergedBatchSize
-		if end > len(rows) {
-			end = len(rows)
+	if len(rows) > 0 {
+		jobs := make([]CompilerJob, 0, (len(rows)+writeMergedBatchSize-1)/writeMergedBatchSize)
+		for start := 0; start < len(rows); start += writeMergedBatchSize {
+			end := start + writeMergedBatchSize
+			if end > len(rows) {
+				end = len(rows)
+			}
+			batch := rows[start:end]
+			jobs = append(jobs, func() error {
+				_, err := eng.InsertChunks(ctx, batch, baseName, kb, "")
+				return err
+			})
 		}
-		batch := rows[start:end]
-		jobs = append(jobs, func() error {
-			_, err := eng.InsertChunks(ctx, batch, baseName, kb, "")
+		if err := runCompilerJobs(ctx, jobs); err != nil {
 			return err
-		})
+		}
 	}
-	if err := runCompilerJobs(ctx, jobs); err != nil {
-		return err
-	}
-	if len(staleIDs) > 0 {
-		if _, err := eng.DeleteChunks(ctx, map[string]interface{}{"id": staleIDs, "kb_id": kb}, baseName, kb); err != nil {
+	if len(keptDeletes) > 0 {
+		if _, err := eng.DeleteChunks(ctx, map[string]interface{}{"id": keptDeletes, "kb_id": kb}, baseName, kb); err != nil {
 			return fmt.Errorf("structure merge remove superseded rows: %w", err)
 		}
-		// A superseded row re-keyed under a new id has to be retracted in the
-		// history too, or a restore would bring the old key back alongside the new
-		// one.
-		w.recordArtifactRemovals(ctx, kb, staleIDs)
+		w.recordArtifactRemovals(ctx, kb, keptDeletes)
 	}
-	w.recordArtifactVersions(ctx, kb, rows)
+	if len(rows) > 0 {
+		w.recordArtifactVersions(ctx, kb, rows)
+	}
 	return nil
 }
 
-func mergeExistingStructureBuckets(ctx context.Context, eng engine.DocEngine, baseName, tenant, kb string, buckets []StructureBucket) ([]string, error) {
-	byIdentity := make(map[string]int, len(buckets))
-	// A deterministic normalization can rename an entity or a relation
-	// endpoint. The old dataset row no longer matches any bucket identity, so
-	// without this map it would survive every future merge. Map the
-	// pre-normalization identities back to the bucket that superseded them.
-	aliasBuckets := make(map[string]int)
-	compileKinds := make([]string, 0, len(buckets))
+// planStructureMerge loads only the dataset rows with a new bucket identity or
+// with an affected document in their source list, then recomputes each touched
+// row. It returns the buckets to write and the ids to remove.
+func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, tenant, kb string, buckets []StructureBucket, scope StructureMergeScope) ([]StructureBucket, []string, error) {
+	newIndex := make(map[string]int, len(buckets))
+	aliasIndex := make(map[string]int)
 	for i := range buckets {
-		byIdentity[structureBucketIdentity(buckets[i])] = i
-		// A predicate rewrite or endpoint swap changes the relation identity.
-		// Retire rows keyed by the old predicate/order as well.
+		if !structureBucketWritable(buckets[i]) {
+			continue
+		}
+		newIndex[structureBucketIdentity(buckets[i])] = i
 		for _, oldType := range buckets[i].OriginalRelationTypes {
 			probe := buckets[i]
 			probe.RelationType = oldType
-			aliasBuckets[structureBucketIdentity(probe)] = i
+			aliasIndex[structureBucketIdentity(probe)] = i
 			probe.FromEntity, probe.ToEntity = probe.ToEntity, probe.FromEntity
-			aliasBuckets[structureBucketIdentity(probe)] = i
+			aliasIndex[structureBucketIdentity(probe)] = i
 		}
 		for _, old := range buckets[i].OriginalNames {
 			if buckets[i].FromEntity != "" || buckets[i].ToEntity != "" {
-				aliasBuckets[structureBucketIdentityWith(buckets[i], "", old, buckets[i].ToEntity)] = i
-				aliasBuckets[structureBucketIdentityWith(buckets[i], "", buckets[i].FromEntity, old)] = i
+				aliasIndex[structureBucketIdentityWith(buckets[i], "", old, buckets[i].ToEntity)] = i
+				aliasIndex[structureBucketIdentityWith(buckets[i], "", buckets[i].FromEntity, old)] = i
 			} else {
-				aliasBuckets[structureBucketIdentityWith(buckets[i], old, "", "")] = i
+				aliasIndex[structureBucketIdentityWith(buckets[i], old, "", "")] = i
 			}
 		}
-		compileKinds = common.AppendUnique(compileKinds, []string{structureCompileKind(buckets[i].CompileKwd)})
 	}
-	if len(byIdentity) == 0 {
-		return nil, nil
+	if len(newIndex) == 0 && len(scope.AffectedDocs) == 0 {
+		return nil, nil, nil
 	}
 
 	const pageSize = 500
-	stale := map[string]bool{}
+	deleteSet := map[string]bool{}
+	existingByIdentity := map[string][]map[string]interface{}{}
 	for offset := 0; ; offset += pageSize {
 		res, err := eng.Search(ctx, &types.SearchRequest{
 			IndexNames: []string{baseName},
 			KbIDs:      []string{kb},
 			SelectFields: []string{
 				"id", "compile_kwd", "compilation_template_ids", "compilation_template_kind_kwd",
-				"type_kwd", "knowledge_graph_kwd", "name_kwd", "entity_type_kwd", "from_entity_kwd", "to_entity_kwd",
+				"type_kwd", "knowledge_graph_kwd", "scope_kwd", "available_int",
+				"name_kwd", "entity_type_kwd", "from_entity_kwd", "to_entity_kwd",
 				"content_with_weight", "source_doc_ids", "source_chunk_ids",
+				"mention_count_int", "graph_confidence_kwd",
 				"create_time", "create_timestamp_flt",
 			},
 			Filter: map[string]interface{}{
-				"kb_id":       kb,
-				"scope_kwd":   "dataset",
-				"compile_kwd": compileKinds,
-				"type_kwd":    []string{"entity", "relation"},
+				"kb_id":     kb,
+				"scope_kwd": "dataset",
+				"type_kwd":  []string{"entity", "relation"},
 			},
 			Offset: offset,
 			Limit:  pageSize,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("structure merge load existing rows: %w", err)
+			return nil, nil, fmt.Errorf("structure merge load existing rows: %w", err)
+		}
+		if res == nil || len(res.Chunks) == 0 {
+			break
 		}
 		for _, row := range res.Chunks {
+			if !isDatasetStructureRow(row) {
+				continue
+			}
 			identity := structureRowIdentity(row)
-			idx, ok := byIdentity[identity]
-			if !ok {
-				aliasIdx, isAlias := aliasBuckets[identity]
-				if !isAlias {
+			if _, ok := newIndex[identity]; ok {
+				existingByIdentity[identity] = append(existingByIdentity[identity], row)
+				continue
+			}
+			if idx, ok := aliasIndex[identity]; ok {
+				bucket := &buckets[idx]
+				if !structureBucketWritable(*bucket) {
 					continue
 				}
-				// Retire the superseded row and carry its provenance over.
-				bucket := &buckets[aliasIdx]
 				bucket.SourceDocIDs = common.AppendUnique(bucket.SourceDocIDs, firstStringSlice(row["source_doc_ids"]))
 				bucket.SourceChunkIDs = common.AppendUnique(bucket.SourceChunkIDs, firstStringSlice(row["source_chunk_ids"]))
 				mergeStructureCreateTime(bucket, row)
 				mergeMentionCounts(bucket, structureRowPayload(row))
 				if id := structureString(row["id"]); id != "" {
-					stale[id] = true
+					deleteSet[id] = true
 				}
 				continue
 			}
-			bucket := &buckets[idx]
-			if !structureBucketWritable(*bucket) {
-				continue
-			}
-			bucket.SourceDocIDs = common.AppendUnique(bucket.SourceDocIDs, firstStringSlice(row["source_doc_ids"]))
-			bucket.SourceChunkIDs = common.AppendUnique(bucket.SourceChunkIDs, firstStringSlice(row["source_chunk_ids"]))
-			mergeStructureCreateTime(bucket, row)
-			payload := structureRowPayload(row)
-			mergeMentionCounts(bucket, payload)
-			if bucket.FromEntity == "" && bucket.ToEntity == "" {
-				existingType := structureString(row["entity_type_kwd"])
-				if existingType == "" {
-					existingType = structureString(payload["type"])
-				}
-				bucket.Type = preferredStructureEntityType(existingType, bucket.Type)
-			}
-			id := structureString(row["id"])
-			newID := datasetLevelStructureID(tenant, kb, structureTemplateIdentity(bucket.TemplateID, bucket.TemplateKind), bucket.Name, bucket.Type, bucket.CompileKwd, bucket.RelationType)
-			if id != "" && id != newID {
-				stale[id] = true
+			if structureRowTouchedByScope(row, scope) {
+				existingByIdentity[identity] = append(existingByIdentity[identity], row)
 			}
 		}
 		if len(res.Chunks) < pageSize {
 			break
 		}
 	}
-	ids := make([]string, 0, len(stale))
-	for id := range stale {
+
+	// Collect other source documents whose current document-level rows may be
+	// used to recompute shared dataset rows.
+	otherDocSet := map[string]bool{}
+	for _, rows := range existingByIdentity {
+		for _, row := range rows {
+			for _, docID := range firstStringSlice(row["source_doc_ids"]) {
+				if docID != "" {
+					otherDocSet[docID] = true
+				}
+			}
+		}
+	}
+	otherDocIDs := make([]string, 0, len(otherDocSet))
+	for docID := range otherDocSet {
+		otherDocIDs = append(otherDocIDs, docID)
+	}
+	sort.Strings(otherDocIDs)
+	docRowsByIdentity, err := loadStructureDocumentRows(ctx, eng, baseName, kb, otherDocIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	ordered := make([]string, 0, len(newIndex)+len(existingByIdentity))
+	seenIdentity := map[string]bool{}
+	for i := range buckets {
+		if !structureBucketWritable(buckets[i]) {
+			continue
+		}
+		identity := structureBucketIdentity(buckets[i])
+		if !seenIdentity[identity] {
+			seenIdentity[identity] = true
+			ordered = append(ordered, identity)
+		}
+	}
+	existingIdentities := make([]string, 0, len(existingByIdentity))
+	for identity := range existingByIdentity {
+		if !seenIdentity[identity] {
+			existingIdentities = append(existingIdentities, identity)
+		}
+	}
+	sort.Strings(existingIdentities)
+	ordered = append(ordered, existingIdentities...)
+
+	results := make([]StructureBucket, 0, len(ordered))
+	for _, identity := range ordered {
+		var newBucket *StructureBucket
+		if idx, ok := newIndex[identity]; ok {
+			copyBucket := buckets[idx]
+			newBucket = &copyBucket
+		}
+		rows := existingByIdentity[identity]
+		if len(rows) == 0 {
+			if newBucket != nil {
+				results = append(results, *newBucket)
+			}
+			continue
+		}
+		primary := selectPrimaryExistingRow(rows, tenant, kb, newBucket)
+		for _, row := range rows {
+			if id := structureString(row["id"]); id != "" && id != structureString(primary["id"]) {
+				deleteSet[id] = true
+			}
+		}
+		survivor, remove := recomputeStructureRow(primary, newBucket, docRowsByIdentity, scope, tenant, kb)
+		if remove {
+			if id := structureString(primary["id"]); id != "" {
+				deleteSet[id] = true
+			}
+			continue
+		}
+		if survivor == nil {
+			continue
+		}
+		if id := structureString(primary["id"]); id != "" {
+			newID := datasetLevelStructureID(tenant, kb,
+				structureTemplateIdentity(survivor.TemplateID, survivor.TemplateKind),
+				survivor.Name, survivor.Type, survivor.CompileKwd, survivor.RelationType)
+			if id != newID {
+				deleteSet[id] = true
+			}
+		}
+		results = append(results, *survivor)
+	}
+	ids := make([]string, 0, len(deleteSet))
+	for id := range deleteSet {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	return ids, nil
+	return results, ids, nil
+}
+
+func isDatasetStructureRow(row map[string]interface{}) bool {
+	if scope := structureString(row["scope_kwd"]); scope != "" && !strings.EqualFold(scope, "dataset") {
+		return false
+	}
+	if n, ok := kccommon.MetaInt(row, "available_int"); ok && n == 0 {
+		return false
+	}
+	kind := strings.ToLower(structureRowType(row))
+	return kind == "entity" || kind == "relation"
+}
+
+func structureRowVariant(row map[string]interface{}) string {
+	kind := types.CompilationKind(row)
+	if kind == "" {
+		kind = structureString(row["compile_kwd"])
+	}
+	variant, err := KwdToVariant(kind)
+	if err != nil {
+		return ""
+	}
+	return string(variant)
+}
+
+func scopeVariantMatches(variants []string, rowVariant string) bool {
+	if len(variants) == 0 {
+		return true
+	}
+	if rowVariant == "" {
+		return false
+	}
+	for _, variant := range variants {
+		if strings.EqualFold(strings.TrimSpace(variant), rowVariant) {
+			return true
+		}
+	}
+	return false
+}
+
+func structureRowTouchedByScope(row map[string]interface{}, scope StructureMergeScope) bool {
+	if len(scope.AffectedDocs) == 0 {
+		return false
+	}
+	rowVariant := structureRowVariant(row)
+	for _, docID := range firstStringSlice(row["source_doc_ids"]) {
+		variants, ok := scope.AffectedDocs[docID]
+		if !ok {
+			continue
+		}
+		if scopeVariantMatches(variants, rowVariant) {
+			return true
+		}
+	}
+	return false
+}
+
+func loadStructureDocumentRows(ctx context.Context, eng engine.DocEngine, baseName, kb string, docIDs []string) (map[string]map[string][]map[string]interface{}, error) {
+	out := map[string]map[string][]map[string]interface{}{}
+	if len(docIDs) == 0 {
+		return out, nil
+	}
+	wanted := make(map[string]bool, len(docIDs))
+	for _, docID := range docIDs {
+		wanted[docID] = true
+	}
+	const pageSize = 500
+	fields := []string{
+		"id", "doc_id", "compile_kwd", "compilation_template_ids", "compilation_template_kind_kwd",
+		"scope_kwd", "type_kwd", "knowledge_graph_kwd", "name_kwd", "entity_type_kwd",
+		"from_entity_kwd", "to_entity_kwd", "content_with_weight", "source_chunk_ids",
+		"mention_count_int", "graph_confidence_kwd",
+	}
+	for offset := 0; ; offset += pageSize {
+		res, err := eng.Search(ctx, &types.SearchRequest{
+			IndexNames:   []string{baseName},
+			KbIDs:        []string{kb},
+			Filter:       map[string]interface{}{"doc_id": docIDs, "exists": "compile_kwd"},
+			SelectFields: fields,
+			Offset:       offset,
+			Limit:        pageSize,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("structure merge load document rows: %w", err)
+		}
+		if res == nil || len(res.Chunks) == 0 {
+			break
+		}
+		for _, row := range res.Chunks {
+			docID := structureString(row["doc_id"])
+			if !wanted[docID] {
+				continue
+			}
+			if _, ok := row["compile_kwd"]; !ok {
+				continue
+			}
+			kind := strings.ToLower(structureRowType(row))
+			if kind != "entity" && kind != "relation" {
+				continue
+			}
+			identity := structureRowIdentity(row)
+			if out[identity] == nil {
+				out[identity] = map[string][]map[string]interface{}{}
+			}
+			out[identity][docID] = append(out[identity][docID], row)
+		}
+		if len(res.Chunks) < pageSize {
+			break
+		}
+	}
+	return out, nil
+}
+
+func selectPrimaryExistingRow(rows []map[string]interface{}, tenant, kb string, newBucket *StructureBucket) map[string]interface{} {
+	if len(rows) == 1 {
+		return rows[0]
+	}
+	if newBucket != nil {
+		wantID := datasetLevelStructureID(tenant, kb,
+			structureTemplateIdentity(newBucket.TemplateID, newBucket.TemplateKind),
+			newBucket.Name, newBucket.Type, newBucket.CompileKwd, newBucket.RelationType)
+		for _, row := range rows {
+			if structureString(row["id"]) == wantID {
+				return row
+			}
+		}
+	}
+	sorted := append([]map[string]interface{}(nil), rows...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return structureString(sorted[i]["id"]) < structureString(sorted[j]["id"])
+	})
+	return sorted[0]
+}
+
+type structureDocContribution struct {
+	description  string
+	chunkIDs     []string
+	mentionCount int
+	confidence   string
+	entityType   string
+}
+
+func aggregateStructureDocRows(rows []map[string]interface{}, isRelation bool) (structureDocContribution, bool) {
+	var out structureDocContribution
+	descriptions := make([]string, 0, len(rows))
+	for _, row := range rows {
+		confidence := structureRowConfidence(row)
+		if isRelation && strings.EqualFold(confidence, "grounded") {
+			continue
+		}
+		if desc := structureRowDescription(row); desc != "" {
+			descriptions = append(descriptions, desc)
+		}
+		out.chunkIDs = common.AppendUnique(out.chunkIDs, firstStringSlice(row["source_chunk_ids"]))
+		out.mentionCount += structureRowMentionCount(row)
+		out.confidence = strongerStructureConfidence(out.confidence, confidence)
+		if !isRelation {
+			out.entityType = preferredStructureEntityType(out.entityType, structureRowEntityType(row))
+		}
+	}
+	if len(descriptions) == 0 {
+		// A row may legitimately contribute no newline segments only when it is
+		// a grounded relation, which was skipped above.
+		contributing := false
+		for _, row := range rows {
+			if isRelation && strings.EqualFold(structureRowConfidence(row), "grounded") {
+				continue
+			}
+			contributing = true
+			break
+		}
+		if !contributing {
+			return structureDocContribution{}, false
+		}
+	}
+	out.description = strings.Join(descriptions, "\n")
+	return out, true
+}
+
+func recomputeStructureRow(primary map[string]interface{}, newBucket *StructureBucket, docRows map[string]map[string][]map[string]interface{}, scope StructureMergeScope, tenant, kb string) (*StructureBucket, bool) {
+	rowVariant := structureRowVariant(primary)
+	if rowVariant == "" && newBucket != nil {
+		if variant, err := KwdToVariant(structureCompileKind(newBucket.CompileKwd)); err == nil {
+			rowVariant = string(variant)
+		}
+	}
+	affected := map[string]bool{}
+	for docID, variants := range scope.AffectedDocs {
+		if scopeVariantMatches(variants, rowVariant) {
+			affected[docID] = true
+		}
+	}
+	newDocSet := map[string]bool{}
+	if newBucket != nil {
+		for _, docID := range newBucket.SourceDocIDs {
+			affected[docID] = true
+			newDocSet[docID] = true
+		}
+	}
+
+	existingDesc := structureRowDescription(primary)
+	existingSources := firstStringSlice(primary["source_doc_ids"])
+	existingChunks := firstStringSlice(primary["source_chunk_ids"])
+	existingPayload := structureRowPayload(primary)
+	existingMentionByDoc := mentionCountsFromPayload(existingPayload)
+	existingMentionCount := structureRowMentionCount(primary)
+	existingConfidence := structureRowConfidence(primary)
+	existingType := structureRowEntityType(primary)
+	isRelation := strings.EqualFold(structureRowType(primary), "relation")
+
+	finalDocs := make([]string, 0, len(existingSources)+len(newDocSet))
+	missingSet := map[string]bool{}
+	presentDocs := map[string]bool{}
+	type docContrib struct {
+		docID string
+		c     structureDocContribution
+	}
+	present := make([]docContrib, 0, len(existingSources))
+	identity := structureRowIdentity(primary)
+	identityRows := docRows[identity]
+	for _, docID := range existingSources {
+		if affected[docID] || newDocSet[docID] {
+			continue
+		}
+		rows := identityRows[docID]
+		if len(rows) == 0 {
+			missingSet[docID] = true
+			finalDocs = append(finalDocs, docID)
+			continue
+		}
+		contrib, ok := aggregateStructureDocRows(rows, isRelation)
+		if !ok {
+			// A document-level row still exists but is grounded (or otherwise
+			// ineligible for the dataset relation): the document intentionally no
+			// longer contributes and must leave the source list.
+			continue
+		}
+		presentDocs[docID] = true
+		finalDocs = append(finalDocs, docID)
+		present = append(present, docContrib{docID: docID, c: contrib})
+	}
+	if newBucket != nil {
+		for _, docID := range newBucket.SourceDocIDs {
+			if docID == "" {
+				continue
+			}
+			if !containsString(finalDocs, docID) {
+				finalDocs = append(finalDocs, docID)
+			}
+		}
+		if len(newBucket.SourceDocIDs) == 0 {
+			// Direct writer calls may omit source ids; keep writing the bucket.
+		}
+	}
+	if newBucket == nil && len(finalDocs) == 0 {
+		return nil, true
+	}
+
+	var result StructureBucket
+	if newBucket != nil {
+		result = *newBucket
+	} else {
+		result = structureBucketFromRow(primary)
+	}
+	mergeStructureCreateTime(&result, primary)
+	if result.TemplateID == "" {
+		if ids := firstStringSlice(primary["compilation_template_ids"]); len(ids) > 0 {
+			result.TemplateID = ids[0]
+		}
+	}
+	if result.TemplateKind == "" {
+		result.TemplateKind = types.CompilationKind(primary)
+	}
+	result.SourceDocIDs = finalDocs
+	for _, pc := range present {
+		if pc.c.entityType != "" && !isRelation {
+			result.Type = preferredStructureEntityType(result.Type, pc.c.entityType)
+		}
+	}
+
+	parts := make([]string, 0, len(present)+2)
+	appendDesc := func(desc string) {
+		desc = strings.TrimSpace(desc)
+		if desc == "" {
+			return
+		}
+		if len(missingSet) > 0 && containsDescriptionSegment(parts, desc) {
+			return
+		}
+		parts = append(parts, desc)
+	}
+	if len(missingSet) > 0 && existingDesc != "" {
+		appendDesc(existingDesc)
+	}
+	for _, pc := range present {
+		appendDesc(pc.c.description)
+	}
+	if newBucket != nil {
+		appendDesc(newBucket.Description)
+	}
+	result.Description = strings.Join(parts, "\n")
+
+	chunks := make([]string, 0, len(existingChunks))
+	if len(missingSet) > 0 {
+		chunks = common.AppendUnique(chunks, existingChunks)
+	}
+	for _, pc := range present {
+		chunks = common.AppendUnique(chunks, pc.c.chunkIDs)
+	}
+	if newBucket != nil {
+		chunks = common.AppendUnique(chunks, newBucket.SourceChunkIDs)
+	}
+	result.SourceChunkIDs = chunks
+
+	mentions := map[string]int{}
+	if len(missingSet) > 0 {
+		for docID, n := range existingMentionByDoc {
+			if missingSet[docID] && n > 0 {
+				mentions[docID] = n
+			}
+		}
+	}
+	for _, pc := range present {
+		if pc.c.mentionCount > 0 {
+			mentions[pc.docID] = pc.c.mentionCount
+		}
+	}
+	if newBucket != nil && len(newBucket.MentionByDoc) > 0 {
+		for docID, n := range newBucket.MentionByDoc {
+			if n > 0 {
+				mentions[docID] = n
+			}
+		}
+	}
+	if len(mentions) > 0 {
+		result.MentionByDoc = mentions
+		result.MentionCount = 0
+		for _, n := range mentions {
+			result.MentionCount += n
+		}
+	} else {
+		result.MentionByDoc = nil
+		if newBucket != nil && newBucket.MentionCount > 0 {
+			result.MentionCount = newBucket.MentionCount
+		} else if len(missingSet) > 0 && existingMentionCount > 0 {
+			result.MentionCount = existingMentionCount
+		} else {
+			result.MentionCount = 0
+		}
+	}
+	if newBucket != nil && newBucket.MentionCount > 0 && len(newBucket.MentionByDoc) == 0 {
+		result.MentionCount += newBucket.MentionCount
+	}
+
+	confidence := ""
+	if newBucket != nil {
+		confidence = newBucket.Confidence
+	}
+	if len(missingSet) > 0 {
+		confidence = strongerStructureConfidence(confidence, existingConfidence)
+	}
+	for _, pc := range present {
+		confidence = strongerStructureConfidence(confidence, pc.c.confidence)
+	}
+	result.Confidence = confidence
+
+	if !isRelation {
+		if existingType != "" && newBucket != nil {
+			result.Type = preferredStructureEntityType(existingType, result.Type)
+		}
+		if result.Type == "" {
+			result.Type = existingType
+		}
+	}
+	if strings.TrimSpace(result.Description) == "" {
+		result.Description = existingDesc
+	}
+	return &result, false
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func containsDescriptionSegment(parts []string, desc string) bool {
+	for _, part := range parts {
+		if strings.Contains(part, desc) {
+			return true
+		}
+	}
+	return false
+}
+
+func strongerStructureConfidence(current, incoming string) string {
+	current = strings.ToLower(strings.TrimSpace(current))
+	incoming = strings.ToLower(strings.TrimSpace(incoming))
+	rank := func(value string) int {
+		switch value {
+		case "verified":
+			return 2
+		case "grounded":
+			return 1
+		default:
+			return 0
+		}
+	}
+	if rank(incoming) > rank(current) {
+		return incoming
+	}
+	return current
+}
+
+func structureBucketFromRow(row map[string]interface{}) StructureBucket {
+	payload := structureRowPayload(row)
+	compileKind := types.CompilationKind(row)
+	templateID := ""
+	if ids := firstStringSlice(row["compilation_template_ids"]); len(ids) > 0 {
+		templateID = ids[0]
+	}
+	bucket := StructureBucket{
+		Description:  structureRowDescription(row),
+		CompileKwd:   structureCompileKind(compileKind),
+		TemplateID:   templateID,
+		TemplateKind: compileKind,
+		Confidence:   structureRowConfidence(row),
+		MentionCount: structureRowMentionCount(row),
+		MentionByDoc: mentionCountsFromPayload(payload),
+	}
+	if strings.EqualFold(structureRowType(row), "relation") {
+		from := structureString(row["from_entity_kwd"])
+		if from == "" {
+			from = structureString(payload["from"])
+		}
+		to := structureString(row["to_entity_kwd"])
+		if to == "" {
+			to = structureString(payload["to"])
+		}
+		relType := structureRelationType(structureString(payload["type"]))
+		bucket.Type = "relation"
+		bucket.FromEntity = from
+		bucket.ToEntity = to
+		bucket.RelationType = relType
+		bucket.Name = from + " -> " + to
+		return bucket
+	}
+	name := structureString(payload["name"])
+	if name == "" {
+		name = structureString(payload["text"])
+	}
+	if name == "" {
+		name = structureString(row["name_kwd"])
+	}
+	bucket.Name = name
+	bucket.Type = structureRowEntityType(row)
+	return bucket
+}
+
+func structureRowDescription(row map[string]interface{}) string {
+	payload := structureRowPayload(row)
+	if desc := structureString(payload["description"]); desc != "" {
+		return desc
+	}
+	if strings.EqualFold(structureRowType(row), "relation") {
+		from := structureString(row["from_entity_kwd"])
+		if from == "" {
+			from = structureString(payload["from"])
+		}
+		to := structureString(row["to_entity_kwd"])
+		if to == "" {
+			to = structureString(payload["to"])
+		}
+		relType := structureRelationType(structureString(payload["type"]))
+		return strings.TrimSpace(strings.Join([]string{from, relType, to}, " "))
+	}
+	name := structureString(payload["name"])
+	if name == "" {
+		name = structureString(payload["text"])
+	}
+	if name == "" {
+		name = structureString(row["name_kwd"])
+	}
+	return name
+}
+
+func structureRowEntityType(row map[string]interface{}) string {
+	if value := structureString(row["entity_type_kwd"]); value != "" {
+		return value
+	}
+	return structureString(structureRowPayload(row)["type"])
+}
+
+func structureRowConfidence(row map[string]interface{}) string {
+	if value := structureString(row["graph_confidence_kwd"]); value != "" {
+		return value
+	}
+	return structureString(structureRowPayload(row)["confidence"])
+}
+
+func structureRowMentionCount(row map[string]interface{}) int {
+	if n, ok := kccommon.MetaInt(row, "mention_count_int"); ok {
+		return int(n)
+	}
+	if n, ok := kccommon.MetaInt(structureRowPayload(row), "mention_count"); ok {
+		return int(n)
+	}
+	return 0
 }
 
 // mergeStructureCreateTime carries an existing dataset row's creation time onto

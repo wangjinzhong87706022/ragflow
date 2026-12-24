@@ -12,6 +12,7 @@ import (
 // buckets so a test can assert the grouping behavior without an engine.
 type fakeWriter struct {
 	buckets               []StructureBucket
+	scope                 StructureMergeScope
 	writeMergedCalls      int
 	projectWikiGraphCalls int
 }
@@ -20,8 +21,9 @@ func (f *fakeWriter) WriteMerged(context.Context, string, string, []kccommon.Pro
 	f.writeMergedCalls++
 	return nil
 }
-func (f *fakeWriter) WriteMergedStructure(_ context.Context, _, _ string, buckets []StructureBucket) error {
+func (f *fakeWriter) WriteMergedStructure(_ context.Context, _, _ string, buckets []StructureBucket, scope StructureMergeScope) error {
 	f.buckets = buckets
+	f.scope = scope
 	return nil
 }
 func (f *fakeWriter) DeleteMergedForVariant(context.Context, string, string, []kccommon.Variant) error {
@@ -66,7 +68,7 @@ func TestMergeStructureDataset_GroupsByName(t *testing.T) {
 		{Variant: kccommon.VariantWiki, DocID: "d4", Content: "wiki page",
 			Meta: map[string]any{"name": "Ignored", "kind": "page"}},
 	}
-	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products); err != nil {
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products, StructureMergeScope{}); err != nil {
 		t.Fatalf("mergeStructureDataset: %v", err)
 	}
 	fw := c.writer.(*fakeWriter)
@@ -100,7 +102,7 @@ func TestMergeStructureDataset_IsolatesTemplates(t *testing.T) {
 		{Variant: kccommon.VariantStructure, DocID: "d1", TemplateID: "tpl1", Kind: "knowledge_graph", Content: "first", Meta: map[string]any{"name": "Engine", "entity_type": "component", "compile_kwd": "hypergraph"}},
 		{Variant: kccommon.VariantStructure, DocID: "d2", TemplateID: "tpl2", Kind: "knowledge_graph", Content: "second", Meta: map[string]any{"name": "engine", "entity_type": "system", "compile_kwd": "hypergraph"}},
 	}
-	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products); err != nil {
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products, StructureMergeScope{}); err != nil {
 		t.Fatalf("mergeStructureDataset: %v", err)
 	}
 	buckets := c.writer.(*fakeWriter).buckets
@@ -131,7 +133,7 @@ func TestMergeStructureDataset_RelationsNotDropped(t *testing.T) {
 		{Variant: kccommon.VariantStructure, DocID: "d2", Content: "rel desc 2",
 			Meta: map[string]any{"kind": "relation", "from": "A", "to": "B", "source_chunk_ids": []string{"c2"}}},
 	}
-	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products); err != nil {
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products, StructureMergeScope{}); err != nil {
 		t.Fatalf("mergeStructureDataset: %v", err)
 	}
 	fw := c.writer.(*fakeWriter)
@@ -168,7 +170,7 @@ func TestMergeStructureDataset_NormalizesRelationIdentity(t *testing.T) {
 		{Variant: kccommon.VariantStructure, DocID: "d2", Content: "second",
 			Meta: map[string]any{"kind": "relation", "from": "a", "to": "b", "relation_type": "related", "source_chunk_ids": []string{"c2"}}},
 	}
-	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products); err != nil {
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products, StructureMergeScope{}); err != nil {
 		t.Fatalf("mergeStructureDataset: %v", err)
 	}
 	buckets := c.writer.(*fakeWriter).buckets
@@ -201,7 +203,7 @@ func TestMergeStructureDataset_DescriptionIsPlainText(t *testing.T) {
 			Content: `{"category":"Person","description":"汉桓帝，禁锢善类","name":"桓帝","type":"entity"}`,
 			Meta:    map[string]any{"name": "桓帝", "entity_type": "Person", "compile_kwd": "list", "source_chunk_ids": []string{"c1"}}},
 	}
-	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products); err != nil {
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products, StructureMergeScope{}); err != nil {
 		t.Fatalf("mergeStructureDataset: %v", err)
 	}
 	fw := c.writer.(*fakeWriter)
@@ -230,7 +232,7 @@ func TestMergeStructureDataset_DescriptionFallbacks(t *testing.T) {
 			Content: `{"from":"Root","to":"Child","type":"related"}`,
 			Meta:    map[string]any{"kind": "relation", "from": "Root", "to": "Child", "relation_type": "related"}},
 	}
-	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products); err != nil {
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products, StructureMergeScope{}); err != nil {
 		t.Fatalf("mergeStructureDataset: %v", err)
 	}
 	fw := c.writer.(*fakeWriter)
@@ -266,7 +268,7 @@ func TestMergeStructureDataset_CompileKwdIsCanonicalKind(t *testing.T) {
 			Content: "Fuel desc",
 			Meta:    map[string]any{"name": "Fuel", "entity_type": "substance", "compile_kwd": "mindmap", "source_chunk_ids": []string{"c2"}}},
 	}
-	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products); err != nil {
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products, StructureMergeScope{}); err != nil {
 		t.Fatalf("mergeStructureDataset: %v", err)
 	}
 	fw := c.writer.(*fakeWriter)
@@ -442,7 +444,7 @@ func TestProductFromChunkMap_PreservesStructurePayloadFieldsThroughMerge(t *test
 	}
 
 	c := &Consumer{writer: &fakeWriter{}}
-	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products); err != nil {
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products, StructureMergeScope{}); err != nil {
 		t.Fatalf("mergeStructureDataset: %v", err)
 	}
 	buckets := c.writer.(*fakeWriter).buckets

@@ -106,7 +106,7 @@ func TestEngineWriterWithoutEngineFailsFast(t *testing.T) {
 			return w.WriteMerged(ctx, "tenant-1", "kb-1", oneProduct)
 		}},
 		{"WriteMergedStructure", func() error {
-			return w.WriteMergedStructure(ctx, "tenant-1", "kb-1", []StructureBucket{{}})
+			return w.WriteMergedStructure(ctx, "tenant-1", "kb-1", []StructureBucket{{}}, StructureMergeScope{})
 		}},
 		{"DeleteStructureForDocs", func() error {
 			return w.DeleteStructureForDocs(ctx, "tenant-1", "kb-1", oneDoc)

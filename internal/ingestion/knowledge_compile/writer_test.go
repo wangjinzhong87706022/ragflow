@@ -226,7 +226,7 @@ func TestWriteMergedStructureMigratesTypeScopedEntityID(t *testing.T) {
 	err := w.WriteMergedStructure(context.Background(), "t1", "kb1", []StructureBucket{{
 		Name: "engine", Type: "component", Description: "incoming", CompileKwd: "hypergraph",
 		TemplateID: "tpl1", TemplateKind: "knowledge_graph", SourceDocIDs: []string{"d2"}, SourceChunkIDs: []string{"c2"},
-	}})
+	}}, StructureMergeScope{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +278,7 @@ func TestWriteMergedStructureKeepsEntityKeywordLowercase(t *testing.T) {
 	w := engineWriter{eng: eng}
 	if err := w.WriteMergedStructure(context.Background(), "t1", "kb1", []StructureBucket{{
 		Name: "Acme Corp", Type: "organization", Description: "company", CompileKwd: "knowledge_graph", TemplateKind: "knowledge_graph",
-	}}); err != nil {
+	}}, StructureMergeScope{}); err != nil {
 		t.Fatalf("WriteMergedStructure: %v", err)
 	}
 	for _, row := range eng.insertedChunks {
@@ -313,7 +313,7 @@ func TestWriteMergedStructurePreservesDistinctRelationTypes(t *testing.T) {
 		{Name: "Acme Corp -> Beta Ltd", Type: "relation", FromEntity: "Acme Corp", ToEntity: "Beta Ltd", RelationType: "supplies", Description: "supply", CompileKwd: "knowledge_graph", TemplateKind: "knowledge_graph"},
 		{Name: "Acme Corp -> Beta Ltd", Type: "relation", FromEntity: "Acme Corp", ToEntity: "Beta Ltd", RelationType: "owns", Description: "ownership", CompileKwd: "knowledge_graph", TemplateKind: "knowledge_graph"},
 	}
-	if err := w.WriteMergedStructure(context.Background(), "t1", "kb1", buckets); err != nil {
+	if err := w.WriteMergedStructure(context.Background(), "t1", "kb1", buckets, StructureMergeScope{}); err != nil {
 		t.Fatalf("WriteMergedStructure: %v", err)
 	}
 	relations := map[string]bool{}
@@ -356,7 +356,7 @@ func TestWriteMergedStructureDoesNotDeleteForInvalidBucket(t *testing.T) {
 	w := engineWriter{eng: eng}
 	err := w.WriteMergedStructure(context.Background(), "t1", "kb1", []StructureBucket{{
 		Name: "Engine", Type: "component", CompileKwd: "hypergraph", TemplateID: "tpl1", TemplateKind: "knowledge_graph",
-	}})
+	}}, StructureMergeScope{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -935,8 +935,9 @@ func (c *Consumer) processBatch(ctx context.Context, tenant, kb, token string, e
 	// claim-fenced write lock (B7 applies to structure writes too): a worker
 	// invalidated by CancelInflight must not write structure rows after a rebuild
 	// has cleared them.
+	structureScope := structureMergeScopeForCompleted(completed, deletedSet)
 	if err := c.withWriteLock(ctx, kb, token, func() error {
-		return c.mergeStructureDataset(ctx, tenant, kb, incoming)
+		return c.mergeStructureDataset(ctx, tenant, kb, incoming, structureScope)
 	}); err != nil {
 		if errors.Is(err, errClaimSuperseded) {
 			common.Info("knowledge_compile: batch stale before structure merge, aborting (rewrite barrier)",
@@ -1733,7 +1734,7 @@ func structureEntityNavLine(payloadJSON string) string {
 // writes scope_kwd="dataset" rows via WriteMergedStructure. This mirrors
 // dataset_structure_merger._merge_bucket but is a self-contained from-scratch
 // path (B3: the legacy unified merge never aggregated structure by name).
-func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string, products []kccommon.Product) error {
+func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string, products []kccommon.Product, scope StructureMergeScope) error {
 	products = kccommon.FilterOrphanRelations(products)
 	common.Info("knowledge_compile: mergeStructureDataset entry",
 		zap.String("kb_id", kb),
@@ -1936,7 +1937,7 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		zap.Int("entities", len(entByKey)),
 		zap.Int("relations", len(relByKey)),
 		zap.Int("total_buckets", len(buckets)))
-	if len(buckets) == 0 {
+	if len(buckets) == 0 && len(scope.AffectedDocs) == 0 {
 		return nil
 	}
 	sort.Slice(buckets, func(i, j int) bool {
@@ -1945,7 +1946,34 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		}
 		return buckets[i].Type < buckets[j].Type
 	})
-	return c.writer.WriteMergedStructure(ctx, tenant, kb, buckets)
+	return c.writer.WriteMergedStructure(ctx, tenant, kb, buckets, scope)
+}
+
+// structureMergeScopeForCompleted builds the dataset-merge retraction scope for
+// completed documents. Structure and mindmap variants are in scope; legacy
+// events without variants cover every structure/mindmap row of the document.
+func structureMergeScopeForCompleted(completed []BacklogEntry, deletedSet map[string]bool) StructureMergeScope {
+	scope := StructureMergeScope{AffectedDocs: map[string][]string{}}
+	for _, entry := range completed {
+		if deletedSet[entry.DocID] {
+			continue
+		}
+		if len(entry.Variants) == 0 {
+			scope.AffectedDocs[entry.DocID] = nil
+			continue
+		}
+		matched := make([]string, 0, len(entry.Variants))
+		for _, variant := range entry.Variants {
+			variant = strings.ToLower(strings.TrimSpace(variant))
+			if variant == string(kccommon.VariantStructure) || variant == string(kccommon.VariantMindmap) {
+				matched = common.AppendUnique(matched, []string{variant})
+			}
+		}
+		if len(matched) > 0 {
+			scope.AffectedDocs[entry.DocID] = matched
+		}
+	}
+	return scope
 }
 
 func normalizedStructureEntityName(name string) string {
