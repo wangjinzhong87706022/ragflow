@@ -201,6 +201,160 @@ func TestEvaluateGraphQualityDuplicateSameTypeButDifferentTypeAllowed(t *testing
 	}
 }
 
+func TestEvaluateGraphQualityAliasGrounded(t *testing.T) {
+	rows := []map[string]interface{}{
+		qualityRow("e1", "entity", qualityPayload(t, map[string]interface{}{
+			"name": "灌溉调度", "type": "dispatch", "confidence": "verified",
+			"aliases": []string{"灌溉", "调度"}, "source_chunk_ids": []string{"c1"},
+		})),
+		qualityRow("e2", "entity", qualityPayload(t, map[string]interface{}{
+			"name": "桃曲坡水库", "type": "reservoir", "confidence": "verified",
+			"source_chunk_ids": []string{"c1"},
+		})),
+		qualityRow("e3", "entity", qualityPayload(t, map[string]interface{}{
+			"name": "不存在实体", "type": "constraint", "confidence": "verified",
+			"source_chunk_ids": []string{"c1"},
+		})),
+	}
+	report := evaluateQuality(rows, map[string]string{"c1": "桃曲坡水库负责灌溉和调度。"},
+		map[string]bool{"dispatch": true, "reservoir": true, "constraint": true}, nil)
+	if report.EntityNameGrounded != 1 || report.EntityAliasGrounded != 1 || report.EntityNamesMissing != 1 {
+		t.Fatalf("grounded/alias/missing = %d/%d/%d, want 1/1/1",
+			report.EntityNameGrounded, report.EntityAliasGrounded, report.EntityNamesMissing)
+	}
+	if report.Ratios.EntityAliasGrounded != graphRoundRatio(1.0/3.0) {
+		t.Fatalf("ratio entity_alias_grounded = %v, want %v", report.Ratios.EntityAliasGrounded, graphRoundRatio(1.0/3.0))
+	}
+	for _, check := range report.FailedChecks {
+		if check.Kind != "entity_name_not_grounded" {
+			continue
+		}
+		for _, finding := range check.Findings {
+			if finding.Entity == "灌溉调度" {
+				t.Fatalf("alias-grounded entity should not be reported missing: %+v", finding)
+			}
+		}
+	}
+}
+
+func TestEvaluateGraphQualityRelationDescriptionGrounding(t *testing.T) {
+	rows := []map[string]interface{}{
+		qualityRow("e1", "entity", qualityPayload(t, map[string]interface{}{
+			"name": "桃曲坡水库", "type": "reservoir", "confidence": "verified", "source_chunk_ids": []string{"c1"},
+		})),
+		qualityRow("e2", "entity", qualityPayload(t, map[string]interface{}{
+			"name": "渭河", "type": "river", "confidence": "verified", "source_chunk_ids": []string{"c1"},
+		})),
+		qualityRow("r1", "relation", qualityPayload(t, map[string]interface{}{
+			"from": "桃曲坡水库", "to": "渭河", "type": "located_in", "confidence": "verified",
+			"description": "桃曲坡水库位于渭河干流上。", "source_chunk_ids": []string{"c1"},
+		})),
+		qualityRow("r2", "relation", qualityPayload(t, map[string]interface{}{
+			"from": "桃曲坡水库", "to": "渭河", "type": "located_in", "confidence": "verified",
+			"description": "桃曲坡水库总库容999万立方米。", "source_chunk_ids": []string{"c1"},
+		})),
+		qualityRow("r3", "relation", qualityPayload(t, map[string]interface{}{
+			"from": "桃曲坡水库", "to": "渭河", "type": "located_in", "confidence": "verified",
+			"source_chunk_ids": []string{"c1"},
+		})),
+	}
+	report := evaluateQuality(rows, map[string]string{"c1": "桃曲坡水库位于渭河干流上，总库容786.8万立方米。"},
+		map[string]bool{"reservoir": true, "river": true}, map[string]bool{"located_in": true})
+	if report.RelationDescTotal != 3 || report.RelationDescGrounded != 1 || report.RelationDescNotGrounded != 1 || report.RelationDescEmpty != 1 {
+		t.Fatalf("relation desc total/grounded/not_grounded/empty = %d/%d/%d/%d, want 3/1/1/1",
+			report.RelationDescTotal, report.RelationDescGrounded, report.RelationDescNotGrounded, report.RelationDescEmpty)
+	}
+	if report.Ratios.RelationDescGrounded != graphRoundRatio(1.0/3.0) {
+		t.Fatalf("ratio relation_desc_grounded = %v, want %v", report.Ratios.RelationDescGrounded, graphRoundRatio(1.0/3.0))
+	}
+	if report.NumbersAbsent != 1 {
+		t.Fatalf("numbers absent = %d, want 1 (999 is unsupported)", report.NumbersAbsent)
+	}
+}
+
+func TestEvaluateGraphQualityScopeIsolation(t *testing.T) {
+	withScope := func(row map[string]interface{}, scope, docID string) map[string]interface{} {
+		row["scope_kwd"] = scope
+		if docID != "" {
+			row["doc_id"] = docID
+		}
+		return row
+	}
+	entity := func(name, chunk string) map[string]interface{} {
+		return qualityRow("e-"+name, "entity", qualityPayload(t, map[string]interface{}{
+			"name": name, "type": "reservoir", "confidence": "verified", "source_chunk_ids": []string{chunk},
+		}))
+	}
+	rows := []map[string]interface{}{
+		withScope(entity("甲水库", "c1"), "doc", "d1"),
+		withScope(entity("乙水库", "c2"), "doc", "d2"),
+		withScope(entity("丙水库", "c3"), "dataset", ""),
+	}
+	chunkTexts := map[string]string{"c1": "甲水库", "c2": "乙水库", "c3": "丙水库"}
+
+	docReport := &GraphQualityReport{Scope: "doc", DocumentID: "d1", Findings: []GraphQualityFinding{}, FailedChecks: []GraphQualityCheck{}, WarningChecks: []GraphQualityCheck{}}
+	evaluateGraphQualityRows(docReport, rows, chunkTexts, map[string]bool{"reservoir": true}, nil)
+	if docReport.TotalEntities != 1 || docReport.ScopeMismatchedRows != 2 {
+		t.Fatalf("doc total/mismatched = %d/%d, want 1/2", docReport.TotalEntities, docReport.ScopeMismatchedRows)
+	}
+
+	datasetReport := &GraphQualityReport{Scope: "dataset", Findings: []GraphQualityFinding{}, FailedChecks: []GraphQualityCheck{}, WarningChecks: []GraphQualityCheck{}}
+	evaluateGraphQualityRows(datasetReport, rows, chunkTexts, map[string]bool{"reservoir": true}, nil)
+	if datasetReport.TotalEntities != 1 || datasetReport.ScopeMismatchedRows != 2 {
+		t.Fatalf("dataset total/mismatched = %d/%d, want 1/2", datasetReport.TotalEntities, datasetReport.ScopeMismatchedRows)
+	}
+}
+
+func TestEvaluateGraphQualityRelationEvidenceLevels(t *testing.T) {
+	entity := func(id, name string) map[string]interface{} {
+		return qualityRow(id, "entity", qualityPayload(t, map[string]interface{}{
+			"name": name, "type": "reservoir", "confidence": "verified", "source_chunk_ids": []string{"c0"},
+		}))
+	}
+	relation := func(id, from, to, desc string, chunks ...string) map[string]interface{} {
+		payload := map[string]interface{}{
+			"from": from, "to": to, "type": "located_in", "confidence": "verified",
+			"source_chunk_ids": chunks,
+		}
+		if desc != "" {
+			payload["description"] = desc
+		}
+		return qualityRow(id, "relation", qualityPayload(t, payload))
+	}
+	rows := []map[string]interface{}{
+		entity("e1", "桃曲坡水库"),
+		entity("e2", "渭河"),
+		entity("e3", "渭 河"),
+		entity("e4", "马栏站"),
+		relation("r0", "桃曲坡水库", "渭河", "桃曲坡水库位于渭河干流上。", "c0"),
+		relation("r1", "桃曲坡水库", "渭河", "桃曲坡水库 位于 渭河干流上。", "c0"),
+		relation("r2", "桃曲坡水库", "渭河", "", "c1"),
+		relation("r3", "桃曲坡水库", "渭河", "", "c2"),
+		relation("r4", "桃曲坡水库", "渭 河", "", "c3"),
+		relation("r5", "桃曲坡水库", "马栏站", "", "c4"),
+		relation("r6", "桃曲坡水库", "渭河", "", "missing"),
+	}
+	chunks := map[string]string{
+		"c0":      "桃曲坡水库位于渭河干流上。",
+		"c1":      "桃曲坡水库位于渭河干流上。另一句。",
+		"c2":      "桃曲坡水库在这里。渭河在那里。",
+		"c3":      "桃曲坡水库位于渭河干流上。",
+		"c4":      "这里只有桃曲坡水库。",
+		"missing": "",
+	}
+	report := evaluateQuality(rows, chunks,
+		map[string]bool{"reservoir": true}, map[string]bool{"located_in": true})
+	got := report.RelationEvidence
+	if got.L0DescriptionExact != 1 || got.L1DescriptionNormalized != 1 || got.L2EndpointsSameSentence != 1 ||
+		got.L3EndpointsSameChunk != 1 || got.L4aEndpointsNormalized != 1 || got.L4bRecordOnly != 1 || got.None != 1 {
+		t.Fatalf("relation evidence levels = %+v, want one at each level", got)
+	}
+	if total := got.L0DescriptionExact + got.L1DescriptionNormalized + got.L2EndpointsSameSentence +
+		got.L3EndpointsSameChunk + got.L4aEndpointsNormalized + got.L4bRecordOnly + got.None; total != 7 {
+		t.Fatalf("relation evidence total = %d, want 7", total)
+	}
+}
+
 func TestGraphAllowedVocabularyPascalCaseTemplateKeys(t *testing.T) {
 	db := setupServiceTestDB(t)
 	pushServiceDB(t, db)

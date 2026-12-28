@@ -160,25 +160,8 @@ func projectEntity(row map[string]interface{}) StructureGraphNode {
 	if v, ok := payload["type"].(string); ok && strings.TrimSpace(v) != "" {
 		typ = strings.TrimSpace(v)
 	}
-	var aliases []string
-	switch a := payload["aliases"].(type) {
-	case string:
-		if strings.TrimSpace(a) != "" {
-			aliases = []string{strings.TrimSpace(a)}
-		}
-	case []interface{}:
-		for _, e := range a {
-			if s, ok := e.(string); ok && strings.TrimSpace(s) != "" {
-				aliases = append(aliases, strings.TrimSpace(s))
-			}
-		}
-	case []string:
-		for _, s := range a {
-			if strings.TrimSpace(s) != "" {
-				aliases = append(aliases, strings.TrimSpace(s))
-			}
-		}
-	}
+	aliases := graphPayloadStringSlice(payload, "aliases")
+	normalizedFrom := graphPayloadStringSlice(payload, "normalized_from")
 	desc := ""
 	for _, k := range []string{"description", "definition_excerpt"} {
 		if v, ok := payload[k].(string); ok {
@@ -191,18 +174,49 @@ func projectEntity(row map[string]interface{}) StructureGraphNode {
 	chunkIDs := graphSourceChunkIDs(payload, row)
 	node := StructureGraphNode{
 		"aliases":          aliases,
+		"normalized_from":  normalizedFrom,
 		"mention_count":    1,
 		"name":             name,
 		"source_chunk_ids": chunkIDs,
 		"source_doc_ids":   graphSourceDocIDs(payload, row),
 		"type":             typ,
 		"description":      desc,
+		"confidence":       graphRowConfidence(row, payload),
 		"update_time":      graphUpdateTime(payload, row),
 	}
 	if mc, ok := graphMentionCount(row); ok {
 		node["mention_count"] = mc
 	}
 	return node
+}
+
+func graphPayloadStringSlice(payload map[string]interface{}, key string) []string {
+	if payload == nil {
+		return nil
+	}
+	var out []string
+	add := func(v interface{}) {
+		switch x := v.(type) {
+		case string:
+			if s := strings.TrimSpace(x); s != "" {
+				out = append(out, s)
+			}
+		case []interface{}:
+			for _, e := range x {
+				if s, ok := e.(string); ok && strings.TrimSpace(s) != "" {
+					out = append(out, strings.TrimSpace(s))
+				}
+			}
+		case []string:
+			for _, s := range x {
+				if strings.TrimSpace(s) != "" {
+					out = append(out, strings.TrimSpace(s))
+				}
+			}
+		}
+	}
+	add(payload[key])
+	return common.Deduplicate(out)
 }
 
 func graphSourceChunkIDs(payload, row map[string]interface{}) []string {
@@ -261,6 +275,9 @@ func graphMentionCount(row map[string]interface{}) (int, bool) {
 }
 
 // projectRelation mirrors _struct_graph_relation + project_relation.
+// It projects the stored evidence fields (description, source_chunk_ids,
+// confidence) so callers do not have to read ES rows directly to recover the
+// relation evidence chain.
 func projectRelation(row map[string]interface{}) StructureGraphRelation {
 	payload := graphLoadPayload(row)
 	src, tgt := "", ""
@@ -292,12 +309,27 @@ func projectRelation(row map[string]interface{}) StructureGraphRelation {
 		// Fall back to the authoritative *_entity_kwd columns.
 		fallbackSrc := strings.TrimSpace(common.FirstEngineString(row["from_entity_kwd"]))
 		fallbackTgt := strings.TrimSpace(common.FirstEngineString(row["to_entity_kwd"]))
-		if fallbackSrc != "" && fallbackTgt != "" {
-			return StructureGraphRelation{"from": fallbackSrc, "to": fallbackTgt, "type": typ, "source_doc_ids": graphSourceDocIDs(payload, row), "update_time": graphUpdateTime(payload, row)}
+		if fallbackSrc == "" || fallbackTgt == "" {
+			return nil
 		}
-		return nil
+		src, tgt = fallbackSrc, fallbackTgt
 	}
-	return StructureGraphRelation{"from": src, "to": tgt, "type": typ, "source_doc_ids": graphSourceDocIDs(payload, row), "update_time": graphUpdateTime(payload, row)}
+	desc := ""
+	if payload != nil {
+		if v, ok := payload["description"].(string); ok {
+			desc = strings.TrimSpace(v)
+		}
+	}
+	return StructureGraphRelation{
+		"from":             src,
+		"to":               tgt,
+		"type":             typ,
+		"description":      desc,
+		"source_chunk_ids": graphSourceChunkIDs(payload, row),
+		"source_doc_ids":   graphSourceDocIDs(payload, row),
+		"confidence":       graphRowConfidence(row, payload),
+		"update_time":      graphUpdateTime(payload, row),
+	}
 }
 
 func graphUpdateTime(payload, row map[string]interface{}) string {

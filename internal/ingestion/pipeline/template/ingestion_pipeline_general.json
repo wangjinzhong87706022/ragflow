@@ -52,6 +52,7 @@
                             "parse_method": "DeepDOC"
                         },
                         "text&code": {},
+                        "json": {},
                         "image": {
                             "ocr_enabled": true
                         },
@@ -258,6 +259,9 @@
                                         "body",
                                         "attachments"
                                     ]
+                                },
+                                {
+                                    "fileFormat": "json"
                                 }
                             ]
                         },

@@ -216,6 +216,12 @@ func (d *LLMMergeDecider) Decide(ctx context.Context, existing, incoming common.
 	if merged == nil {
 		return DecisionKeepBoth, common.Product{}, nil
 	}
+	if incomingPayload := parsePayload(incoming.Content); incomingPayload != nil {
+		aliases := applyMergeInvariantsWithIncoming(existing, merged, []map[string]any{incomingPayload}, d.SourceMember, d.TargetMember)
+		for alias, canonical := range aliases {
+			d.recordAlias(alias, canonical)
+		}
+	}
 	replacement, err := d.BuildReplacement(ctx, existing, incoming, merged)
 	if err != nil {
 		return DecisionKeepBoth, common.Product{}, err
@@ -477,13 +483,56 @@ func mergePairsBatch(ctx context.Context, chat common.ChatInvoker, llmID string,
 	if len(pairs) == 0 {
 		return nil, nil
 	}
-	var b strings.Builder
-	for _, p := range pairs {
-		b.WriteString(fmt.Sprintf("Pair %d:\nItem A (existing):\n%s\n\nItem B (incoming):\n%s\n\n", p.Index, p.Existing, p.Incoming))
+	out := make([]BatchMergeResult, len(pairs))
+	var pending []MergePairInput
+	var pendingSlots []int
+	for i, p := range pairs {
+		existingPayload := parsePayload(p.Existing)
+		incomingPayload := parsePayload(p.Incoming)
+		if existingPayload == nil || incomingPayload == nil {
+			pending = append(pending, p)
+			pendingSlots = append(pendingSlots, i)
+			continue
+		}
+		switch alignmentVerdict(existingPayload, incomingPayload) {
+		case "reject":
+			out[i] = BatchMergeResult{Index: p.Index}
+		case "merge":
+			out[i] = BatchMergeResult{
+				Index:      p.Index,
+				Duplicated: true,
+				Merged:     directAlignedMerge(existingPayload, incomingPayload),
+			}
+		default:
+			pending = append(pending, p)
+			pendingSlots = append(pendingSlots, i)
+		}
 	}
+	if len(pending) == 0 {
+		return out, nil
+	}
+	// The prompt numbers pending pairs by their local 0-based position so a
+	// model echoing "index" and section-position mocks agree; the original
+	// global Index is restored when scattering the verdicts back.
+	var b strings.Builder
+	applyAlignment := false
+	for i, p := range pending {
+		b.WriteString(fmt.Sprintf("Pair %d:\nItem A (existing):\n%s\n\nItem B (incoming):\n%s\n\n",
+			i, p.Existing, p.Incoming))
+		if !applyAlignment && alignmentPromptApplies(parsePayload(p.Existing), parsePayload(p.Incoming)) {
+			applyAlignment = true
+		}
+	}
+	systemPrompt := mergeSystemPrompt
+	if applyAlignment {
+		if p := alignmentPrompt(); p != "" {
+			systemPrompt += "\n\n" + p
+		}
+	}
+	systemPrompt += "\n\n" + batchMergeDecisionInstruction
 	res, err := common.GenJSON(ctx, chat, common.ChatRequest{
 		LLMID:        llmID,
-		SystemPrompt: mergeSystemPrompt + "\n\n" + batchMergeDecisionInstruction,
+		SystemPrompt: systemPrompt,
 		UserPrompt:   b.String(),
 		Temperature:  &mergeJudgeTemperature,
 	})
@@ -492,37 +541,53 @@ func mergePairsBatch(ctx context.Context, chat common.ChatInvoker, llmID string,
 	}
 	arr, ok := res["pairs"].([]any)
 	if !ok {
-		// Model returned no array: treat every pair as not duplicated rather
-		// than failing the whole batch.
-		out := make([]BatchMergeResult, len(pairs))
-		for i, p := range pairs {
-			out[i] = BatchMergeResult{Index: p.Index}
-		}
+		// Model returned no array: treat every pending pair as not duplicated
+		// rather than failing the whole batch.
 		return out, nil
 	}
-	byIndex := make(map[int]BatchMergeResult, len(arr))
-	for _, el := range arr {
+	byPosition := make(map[int]BatchMergeResult, len(arr))
+	for pos, el := range arr {
 		obj, ok := el.(map[string]any)
 		if !ok {
 			continue
 		}
-		idx, _ := obj["index"].(float64)
+		idx, hasIdx := obj["index"].(float64)
+		slot := pos
+		if hasIdx {
+			slot = int(idx)
+		}
 		dup, _ := obj["duplicated"].(bool)
 		var merged map[string]any
 		if m, ok := obj["merged"].(map[string]any); ok {
 			merged = m
 		}
-		byIndex[int(idx)] = BatchMergeResult{Index: int(idx), Duplicated: dup, Merged: merged}
+		byPosition[slot] = BatchMergeResult{Duplicated: dup, Merged: merged}
 	}
-	out := make([]BatchMergeResult, len(pairs))
-	for i, p := range pairs {
-		if r, ok := byIndex[p.Index]; ok {
-			out[i] = r
-		} else {
-			out[i] = BatchMergeResult{Index: p.Index}
+	for pos, slot := range pendingSlots {
+		r, ok := byPosition[pos]
+		if !ok {
+			r = byPosition[slot]
 		}
+		r.Index = pending[pos].Index
+		out[slot] = r
 	}
 	return out, nil
+}
+
+// directAlignedMerge mirrors the "merge" branch of _struct_merge_pair: the
+// alignment table has already decided the two payloads are the same entity,
+// so no LLM call is needed.
+func directAlignedMerge(existingPayload, incomingPayload map[string]any) map[string]any {
+	merged := clonePayload(existingPayload)
+	merged["aliases"] = unionAliases([]map[string]any{existingPayload, incomingPayload})
+	merged["description"] = chooseDescription(existingPayload, []map[string]any{incomingPayload})
+	if preferred := alignedCanonical([]map[string]any{existingPayload, incomingPayload}); preferred != "" {
+		merged["name"] = preferred
+	}
+	if typ := strings.TrimSpace(stringOf(existingPayload["type"])); typ != "" {
+		merged["type"] = typ
+	}
+	return merged
 }
 
 // recordAlias adds one alias→canonical mapping (thread-safe).
@@ -552,9 +617,22 @@ func mergePair(ctx context.Context, chat common.ChatInvoker, llmID, existingCont
 	if existingPayload == nil || incomingPayload == nil {
 		return nil, nil
 	}
+	switch alignmentVerdict(existingPayload, incomingPayload) {
+	case "reject":
+		return nil, nil
+	case "merge":
+		return directAlignedMerge(existingPayload, incomingPayload), nil
+	}
+	systemPrompt := mergeSystemPrompt
+	if alignmentPromptApplies(existingPayload, incomingPayload) {
+		if p := alignmentPrompt(); p != "" {
+			systemPrompt += "\n\n" + p
+		}
+	}
+	systemPrompt += "\n\n" + mergeDecisionInstruction
 	res, err := common.GenJSON(ctx, chat, common.ChatRequest{
 		LLMID:        llmID,
-		SystemPrompt: mergeSystemPrompt + "\n\n" + mergeDecisionInstruction,
+		SystemPrompt: systemPrompt,
 		UserPrompt:   fmt.Sprintf(mergeUserPrompt, payloadJSON(existingPayload), payloadJSON(incomingPayload)),
 		Temperature:  &mergeJudgeTemperature,
 	})
@@ -612,6 +690,102 @@ func applyMergeInvariants(existing common.Product, mergedPayload map[string]any,
 		setEndpointField(mergedPayload, tgtAliases, to)
 	}
 	return mergedPayload
+}
+
+// applyMergeInvariantsWithIncoming mirrors _struct_apply_merge_invariants:
+// lock identity fields, resolve the preferred canonical name, keep cited
+// descriptions, merge aliases, and return alias→canonical mappings. The
+// legacy single-argument applyMergeInvariants stays unchanged so exact-name
+// merges keep their established type-upgrade behavior.
+func applyMergeInvariantsWithIncoming(existing common.Product, mergedPayload map[string]any, incomingPayloads []map[string]any, memberFields ...string) map[string]string {
+	aliases := map[string]string{}
+	existingPayload := parsePayload(existing.Content)
+	if existingPayload == nil {
+		return aliases
+	}
+	kind, _ := existing.Meta["kind"].(string)
+	if kind == "relation" {
+		applyMergeInvariants(existing, mergedPayload, memberFields...)
+		if typ := strings.TrimSpace(stringOf(existingPayload["type"])); typ != "" {
+			mergedPayload["type"] = typ
+		}
+		if len(incomingPayloads) > 0 {
+			mergedPayload["description"] = chooseDescription(existingPayload, incomingPayloads)
+		}
+		confidences := []string{strings.TrimSpace(stringOf(existingPayload["confidence"]))}
+		for _, incoming := range incomingPayloads {
+			confidences = append(confidences, strings.TrimSpace(stringOf(incoming["confidence"])))
+		}
+		for _, conf := range confidences {
+			if conf == "verified" {
+				mergedPayload["confidence"] = "verified"
+				return aliases
+			}
+		}
+		for _, conf := range confidences {
+			if conf != "" {
+				mergedPayload["confidence"] = conf
+				break
+			}
+		}
+		return aliases
+	}
+	if kind != "" && kind != "entity" {
+		return aliases
+	}
+
+	canonicalName := strings.TrimSpace(entityName(existingPayload))
+	if canonicalName == "" {
+		canonicalName = entityNameValue(existing)
+	}
+	allPayloads := make([]map[string]any, 0, 1+len(incomingPayloads))
+	allPayloads = append(allPayloads, existingPayload)
+	allPayloads = append(allPayloads, incomingPayloads...)
+	preferredName := alignedCanonical(allPayloads)
+	if preferredName == "" {
+		entityType := strings.ToLower(strings.TrimSpace(stringOf(existingPayload["type"])))
+		for _, payload := range allPayloads {
+			preferredName = resolveAlignmentCanonical(entityType,
+				strings.TrimSpace(stringOf(payload["name"])),
+				stringOf(payload["description"]))
+			if preferredName != "" {
+				break
+			}
+		}
+	}
+	if preferredName == "" {
+		preferredName = canonicalName
+	}
+	if preferredName != "" {
+		mergedPayload["name"] = preferredName
+	}
+	if typ := strings.TrimSpace(stringOf(existingPayload["type"])); typ != "" {
+		mergedPayload["type"] = typ
+	}
+	if len(incomingPayloads) > 0 {
+		mergedPayload["description"] = chooseDescription(existingPayload, incomingPayloads)
+	}
+	extraNames := []string{}
+	if canonicalName != "" && preferredName != "" && canonicalName != preferredName {
+		extraNames = append(extraNames, canonicalName)
+		aliases[canonicalName] = preferredName
+	}
+	for _, incoming := range incomingPayloads {
+		incomingName := strings.TrimSpace(stringOf(incoming["name"]))
+		if incomingName != "" && incomingName != preferredName {
+			extraNames = append(extraNames, incomingName)
+			aliases[incomingName] = preferredName
+		}
+	}
+	mergedAliases := unionAliases(allPayloads, extraNames...)
+	kept := make([]string, 0, len(mergedAliases))
+	for _, alias := range mergedAliases {
+		if !strings.EqualFold(alias, preferredName) {
+			kept = append(kept, alias)
+		}
+	}
+	mergedPayload["aliases"] = kept
+	return aliases
 }
 
 func endpointAliasesWithMember(base []string, explicitMember string) []string {
@@ -697,6 +871,9 @@ func rewriteRelationPayload(payload map[string]any, aliases map[string]string, m
 // merged row from its new payload (mirrors the column re-derivation in
 // _struct_rebuild_doc_storage_doc).
 func refreshMetaFromPayload(meta map[string]any, kind string, payload map[string]any, memberFields ...string) {
+	if conf := strings.TrimSpace(stringOf(payload["confidence"])); conf != "" {
+		meta["confidence"] = conf
+	}
 	if kind == "entity" {
 		if name := entityName(payload); name != "" {
 			meta["name"] = name

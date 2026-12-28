@@ -1,0 +1,125 @@
+# 桃曲坡水库四份预案的实体对齐表。
+# 全局规则只保留引用。抽取提示和合并判断都读本文件，因此不受全局规则 4096 字限制。
+# 同一 type + key 才是同一个实体。forms 里的写法对齐到 canonical。
+# 名称必须能在引用块里原样找到，本表不发明原文没有的说法。
+
+prompt: |
+  rechunk（四份预案切片分组，仅用于重分组不改写原文）：
+  - 运用计划：第1–3章按章再按节（2.5汛限、2.7防御、3.4兴利等）；安全度汛措施章按节；特性表整表一组。
+  - 防洪预案：第7章按7.1–7.4分级（条件+措施+终止）；第3章3.1.2种类与危害；第4章监测报告分节；第5–9章应急调度/保障/后期/宣传培训按节；险情专节情形+抢护同组。
+  - 大坝预案：4.2按Ⅳ–Ⅰ级与响应措施同组，4.3处置另分；4.1.3报警、4.1.4预警级别；第2–5章按节；应急结束与4.5善后按项。
+  - 规程：第3–8章调度内容归对应 dispatch；工程概况/基本情况按小节，参数与叙述同节。
+  语义对齐只合并类型相同且唯一关键属性相同的实体。属性不同则各自保留，禁止互写别名。
+  规范名用下表左端。右端是别名，且必须出现在引用块里。表外别名只有同一句话写明等价才写。
+  单独的「中心」「水库」不是全局别名；抢险队伍、附表5、防汛领导小组语境下「中心」「中心抢险队伍」「中心防汛抢险队」指陕西省桃曲坡水库灌溉中心。市防汛办不是铜川市防汛抗旱指挥部的别名，区防汛办也不是耀州区防汛抗旱指挥部的别名。低洞与高洞不是别名。岔口站是机构，不是断面。马栏站与马栏管理站原文未写「即」，不对齐。运用计划附表5「第一支队」「第二支队」「第三支队」分别与正文机关片、枢纽片、飞龙片为同一三支中心抢险队。
+  标题与归属（连线仍以业务逻辑为准）：
+  - 去掉序号的章节标题，若就是本级 response_stage、dispatch 或泄流阶段，写入对应实体的 forms/aliases，或只作分块脉络；不另建「响应措施」「启动条件」「防御重点」「组织体系」「编制目的」等实体。
+  - 同句能确定的边优先：constraint/event triggers 阶段，阶段 applies_to 措施，organization responsible_for 阶段或可回执 measure，measure acts_on 工程对象。同句说不清时，才按该节标题之上的阶段或调度业务挂靠，且关系类型不变，禁止用 responsible_for 代替 triggers/calls_for，禁止为消游离把同段实体两两全连。
+  - 标题「Ⅳ级响应」仅在防洪抢险预案节内对齐防洪抢险响应键，在大坝安全预案节内对齐大坝应急响应键；不得跨文件、跨键。规程里的预警级别不对齐到抢险或大坝响应。
+  别名表（类型，唯一关键属性）：
+  - organization，枢纽管理站：桃曲坡水库枢纽管理站＝水库枢纽管理站＝枢纽管理站＝枢纽站
+  - organization，岔口站：岔口管理站＝岔口站
+  - organization，灌溉中心：陕西省桃曲坡水库灌溉中心＝省桃曲坡水库灌溉中心＝桃曲坡水库灌溉中心
+  - organization，机关片抢险队、枢纽片抢险队、飞龙片抢险队：规范名用机关片、枢纽片、飞龙片；三支共122人隶属灌溉中心，不与枢纽站、飞龙公司混并
+  - organization，灌溉科：中心灌溉科＝联防指挥部办公室＝中心防震减灾办公室（原文写「即」）
+  - organization，联防指挥部：桃曲坡水库联合防汛指挥部＝桃曲坡水库联防指挥部＝水库联防指挥部＝联合防汛指挥部（本库语境）
+  - organization，铜川市防汛抗旱指挥部：铜川市防汛抗旱指挥部＝市防汛抗旱指挥部；同句「市防指」指该机构
+  - organization，市水防中心：铜川市水务局水防中心＝市水防中心（汛情通报电话表与正文并称）
+  - organization，陕西省水利厅：陕西省水利厅＝省水利厅
+  - organization，省防汛抗旱指挥部：省防汛抗旱指挥部（调度规程写明防洪调度服从该机构）
+  - organization，耀州区防汛抗旱指挥部、富平县防汛抗旱指挥部、中心防汛领导小组、铜川市水务局、耀州区水务局、西安水文局：各为独立机构，只做同名合并
+  - engineering_object，低放水洞：低放水洞＝低洞＝低输水洞。高放水洞＝高洞。二者不互别名
+  - engineering_object，桃曲坡水库、拦河坝、溢洪道、红星水库、尚书水库、柳林水文站、马栏河、马栏河引水口、沮河、岔口断面：规范名单独成点；共享雨量站地名（马栏≠马栏站组织、陈家坡、黄堡、柳林、庙湾、石柱、瑶曲等）建 engineering_object 时名称用原文地名，关系 part_of 桃曲坡水库或 monitors 枢纽；泛称「水库」「大坝」「闸门」「泄水洞」「水库枢纽」不单建点
+  - response_stage，防洪抢险响应：同节「Ⅳ级应急抢险响应」与标题「Ⅳ级响应」对齐，Ⅲ、Ⅱ、Ⅰ级同理。规范名用应急抢险响应；第7章「应急响应」是章题不是实体
+  - response_stage，大坝应急响应：大坝预案「Ⅳ级应急响应」与「Ⅳ级响应」对齐，其他级同理。4.2「应急响应」是节题不是实体。不得写入防洪抢险响应
+  - response_stage，大坝安全预警：4.1.4「Ⅳ级蓝色预警」至「Ⅰ级红色预警」各建点；不与大坝应急响应、防洪抢险响应对齐
+  - 应急响应：泛称「应急响应」、流程图不建点；防洪应急抢险响应与大坝应急响应Ⅰ–Ⅳ同号禁止跨文件对齐
+  - 引用条款：出现「按照/依据/遵照…预案/规程/计划/方案」等上位或并列文件后紧跟的「×级应急响应事件」或同句等级，只写入措施/约束描述或边的说明，不建 response_stage；本文件自身的分级仍按本节标题与启动句建点。
+  - 引用块：source_chunk_ids 仅能使用本批（当前文档）切片 id；模型若给出不存在于本批的 id，编译会按名称重推断到本批块。
+  唯一关键属性不同则禁止对齐：
+  - response_stage：防御、大坝蓝黄橙红预警、大坝应急响应、防洪抢险响应、规程预警级别、泄流阶段，再加ⅠⅡⅢⅣ。序号相同也不对齐
+  - constraint：分号「;」「；」隔开的启动条件必须逐条拆分（逗号段不另拆），示例 IV 级第(2)项四段各建一条；主汛期汛限786.80米（7–9月）与次汛期788.00米（6、10月）各一条；上报分一般情况在2天内、严重情况、紧急情况在1小时内，名称须与引用块一致
+  - measure：低洞全开、溢洪道局部开启、溢洪道全开分开；制定调度/应急调度/应对处理/抢险技术方案是措施；「抢险方案」「处理措施」提纲不建点
+  - measure（可回执示例）：停马栏河引水、开低洞、溢洪道局部/全开、预泄、出口河道巡查、泄洪通知、人员撤离、管制、筑子埝、全面撤离、备用电源、配水/调度单/回执、汛前培训演练等；章题「安全度汛」「工程概况」「应急保障」「险情监测」等不建 measure
+  - response_stage（补充）：防洪「×级应急抢险响应」与节内「×级响应」同键；大坝「×级应急响应」同键；4.1.4 四色预警独立；泄流段名称用原文；防御标准/泄洪条件不写进阶段描述
+  - organization（补充）：大坝Ⅳ级由保障机构、Ⅲ–Ⅰ级由指挥机构启动→ responsible_for 对应大坝应急响应；框架图不建点；「保证通讯/供电」无路径不建机构
+  - engineering_object（补充）：须抽桃曲坡水库、拦河坝、溢洪道、高低洞、沮河；特性表参数「名称：数值+单位」写入对应对象；闸门 part_of 所属洞/溢洪道
+  - 应急调度：「应急调度」节题不是 dispatch；应急调度方案、防御调度方案、填应急调度单/执行单是 measure。无第七类「应急调度」业务实体
+  - 险情监测与报告：章题不建实体；巡查清单不逐条建 hazard；巡查频次入 monitors 边描述；2天/1天/1小时上报时限用已有 constraint 档；枢纽站 monitors 工程部位
+  - 工程险情及危害性分析：仅防洪预案第3章；章题与3.1节题不建实体；3.1.2种类与第5章同部位 hazard 合并；3.2溃坝演算不建点
+  - 工程概况：章题及流域概况、除险加固实施情况、安全鉴定情况节题不建实体；四文档概况正文合并入同一桃曲坡水库/拦河坝/溢洪道/高低洞描述，不重复建点
+  - 游离点补边：若无证据链到业务宿主，优先挂到该实体出处 chunk 的原文节标题所对应的调度/响应等级/措施类实体，关系用 associated_with 或类型规则谓词；禁止仅为连通而把 engineering_object 等硬性 part_of 到桃曲坡水库
+  - 突发事件及其后果分析、应急组织体系、运行机制：仅大坝预案第2–4章相关节题不建实体；后果写入 event 描述；组织体系图不建点
+  - 应急预案：本库两份预案及国家和上级预案文件名不建实体；执行时写在措施或阶段描述里
+  - 安全度汛：「安全度汛」「安全度汛措施」「度汛措施」及责任落实表名不建实体；编制目的中的保障安全度汛只写入描述
+  - 后期处置：口语「后置处置」按「后期处置」理解；与「善后处置」「善后处理」同为章题不建实体。运用计划、调度规程无独立后期处置章
+  - 宣传培训和演练：章题不建实体；汛前培训、演练、发布汛情、避险宣传各建 measure。铜川市应急指挥机构在本文另指市级指挥体系，不与市防指自动对齐
+  - 应急保障：章题及组织/队伍/物资/通信/经费/其它保障节题不建实体。「通讯应急保障」作准备职责写入描述。物资限额与枢纽站实有数量用 stocks，不与运用计划第四章机构重复建点；与工程特性表无关
+  - 工程特性表：「桃曲坡水库水文工程特性表」（规程附件1）与「水库工程特性表」「桃曲坡水库工程特性表」为同一套参数表，表名均不建实体；左侧水文特性写入桃曲坡水库/沮河描述，右侧主坝/溢洪道/放水洞分栏写入对应 engineering_object
+  - organization，防汛抗旱专家组：中心防汛抗旱专家组（防洪预案6.1.2，与指挥机构并列的技术机构）
+  - event：一般洪水、设计标准洪水、校核标准洪水、超标准洪水、地震、突发水污染、恐怖袭击、漫顶、溃坝、溃坝洪水。重现期写入描述，不作别名
+  - dispatch：防洪调度、灌溉调度、供水调度、生态用水调度、泥沙调度、兴利调度（章名「防洪/兴利调度计划」「综合利用调度」归入这六类之一，不另建计划名实体）
+  - 运用计划：第1章「基本情况」同工程概况口径；第2章「防洪调度计划」、第3章「兴利调度计划」为章题不建点，正文分别归防洪调度、兴利调度（及灌/supply/生态描述）
+  - measure：制定调度方案、拟定调度方案、调配方案、兴利调度单下达等一次性方案动作为措施，不是 dispatch
+  - hazard 用部位加险情。person 用姓名。resource 用品名
+
+aliases:
+  - {type: organization, key: 枢纽管理站, canonical: 桃曲坡水库枢纽管理站, forms: [桃曲坡水库枢纽管理站, 桃曲坡水库灌溉中心枢纽管理站, 水库枢纽管理站, 枢纽管理站, 枢纽站]}
+  - {type: organization, key: 岔口站, canonical: 岔口管理站, forms: [岔口管理站, 岔口站]}
+  - {type: organization, key: 灌溉中心, canonical: 陕西省桃曲坡水库灌溉中心, forms: [陕西省桃曲坡水库灌溉中心, 省桃曲坡水库灌溉中心, 桃曲坡水库灌溉中心, 灌溉中心]}
+  - {type: organization, key: 机关片抢险队, canonical: 机关片, forms: [机关片, 第一支队]}
+  - {type: organization, key: 枢纽片抢险队, canonical: 枢纽片, forms: [枢纽片, 第二支队]}
+  - {type: organization, key: 飞龙片抢险队, canonical: 飞龙片, forms: [飞龙片, 第三支队]}
+  - {type: organization, key: 灌溉科, canonical: 中心灌溉科, forms: [中心灌溉科, 联防指挥部办公室, 中心防震减灾办公室]}
+  - {type: organization, key: 联防指挥部, canonical: 桃曲坡水库联合防汛指挥部, forms: [桃曲坡水库联合防汛指挥部, 桃曲坡水库联防指挥部, 水库联防指挥部, 联合防汛指挥部, 联防指挥部]}
+  - {type: organization, key: 铜川市防汛抗旱指挥部, canonical: 铜川市防汛抗旱指挥部, forms: [铜川市防汛抗旱指挥部, 市防汛抗旱指挥部, 市防指]}
+  - {type: organization, key: 市水防中心, canonical: 铜川市水务局水防中心, forms: [铜川市水务局水防中心, 市水防中心]}
+  - {type: organization, key: 陕西省水利厅, canonical: 陕西省水利厅, forms: [陕西省水利厅, 省水利厅]}
+  - {type: organization, key: 省防汛抗旱指挥部, canonical: 省防汛抗旱指挥部, forms: [省防汛抗旱指挥部]}
+  - {type: organization, key: 耀州区防汛抗旱指挥部, canonical: 耀州区防汛抗旱指挥部, forms: [耀州区防汛抗旱指挥部]}
+  - {type: organization, key: 富平县防汛抗旱指挥部, canonical: 富平县防汛抗旱指挥部, forms: [富平县防汛抗旱指挥部]}
+  - {type: organization, key: 中心防汛领导小组, canonical: 中心防汛领导小组, forms: [中心防汛领导小组]}
+  - {type: organization, key: 铜川市水务局, canonical: 铜川市水务局, forms: [铜川市水务局]}
+  - {type: organization, key: 耀州区水务局, canonical: 耀州区水务局, forms: [耀州区水务局]}
+  - {type: organization, key: 西安水文局, canonical: 西安水文局, forms: [西安水文局]}
+  - {type: organization, key: 马栏站, canonical: 马栏站, forms: [马栏站]}
+  - {type: organization, key: 大坝安全应急指挥部, canonical: 桃曲坡水库大坝安全应急指挥机构, forms: [桃曲坡水库大坝安全应急指挥机构, 桃曲坡水库大坝安全应急指挥部]}
+  - {type: organization, key: 大坝安全应急保障机构, canonical: 桃曲坡水库大坝安全应急保障机构, forms: [桃曲坡水库大坝安全应急保障机构, 大坝安全应急保障机构]}
+  - {type: organization, key: 防汛抗旱专家组, canonical: 中心防汛抗旱专家组, forms: [中心防汛抗旱专家组]}
+  - {type: engineering_object, key: 低放水洞, canonical: 低放水洞, forms: [低放水洞, 低洞, 低输水洞]}
+  - {type: engineering_object, key: 高放水洞, canonical: 高放水洞, forms: [高放水洞, 高洞]}
+  - {type: engineering_object, key: 桃曲坡水库, canonical: 桃曲坡水库, forms: [桃曲坡水库]}
+  - {type: engineering_object, key: 拦河坝, canonical: 拦河坝, forms: [拦河坝]}
+  - {type: engineering_object, key: 溢洪道, canonical: 溢洪道, forms: [溢洪道]}
+  - {type: engineering_object, key: 红星水库, canonical: 红星水库, forms: [红星水库]}
+  - {type: engineering_object, key: 尚书水库, canonical: 尚书水库, forms: [尚书水库]}
+  - {type: engineering_object, key: 柳林水文站, canonical: 柳林水文站, forms: [柳林水文站, 柳林]}
+  - {type: engineering_object, key: 马栏河, canonical: 马栏河, forms: [马栏河]}
+  - {type: engineering_object, key: 马栏河引水口, canonical: 马栏河引水口, forms: [马栏河引水口]}
+  - {type: engineering_object, key: 雨量站_陈家坡, canonical: 陈家坡雨量站, forms: [陈家坡]}
+  - {type: engineering_object, key: 雨量站_黄堡, canonical: 黄堡雨量站, forms: [黄堡]}
+  - {type: engineering_object, key: 雨量站_庙湾, canonical: 庙湾雨量站, forms: [庙湾]}
+  - {type: engineering_object, key: 雨量站_石柱, canonical: 石柱雨量站, forms: [石柱]}
+  - {type: engineering_object, key: 雨量站_瑶曲, canonical: 瑶曲雨量站, forms: [瑶曲]}
+  - {type: response_stage, key: Ⅳ级应急抢险响应, canonical: Ⅳ级应急抢险响应, forms: [Ⅳ级应急抢险响应, IV级应急抢险响应, Ⅳ级响应, IV级响应]}
+  - {type: response_stage, key: Ⅲ级应急抢险响应, canonical: Ⅲ级应急抢险响应, forms: [Ⅲ级应急抢险响应, III级应急抢险响应, Ⅲ级响应, III级响应]}
+  - {type: response_stage, key: Ⅱ级应急抢险响应, canonical: Ⅱ级应急抢险响应, forms: [Ⅱ级应急抢险响应, II级应急抢险响应, Ⅱ级响应, II级响应]}
+  - {type: response_stage, key: Ⅰ级应急抢险响应, canonical: Ⅰ级应急抢险响应, forms: [Ⅰ级应急抢险响应, I级应急抢险响应, Ⅰ级响应, I级响应]}
+  - {type: engineering_object, key: 沮河, canonical: 沮河, forms: [沮河]}
+  - {type: engineering_object, key: 岔口断面, canonical: 岔口断面, forms: [岔口断面]}
+  - {type: event, key: 一般洪水, canonical: 一般洪水, forms: [一般洪水]}
+  - {type: event, key: 设计标准洪水, canonical: 设计标准洪水, forms: [设计标准洪水]}
+  - {type: event, key: 校核标准洪水, canonical: 校核标准洪水, forms: [校核标准洪水]}
+  - {type: event, key: 超标准洪水, canonical: 超标准洪水, forms: [超标准洪水]}
+  - {type: event, key: 地震, canonical: 地震, forms: [地震]}
+  - {type: event, key: 突发水污染, canonical: 突发水污染, forms: [突发水污染]}
+  - {type: event, key: 恐怖袭击, canonical: 恐怖袭击, forms: [恐怖袭击]}
+  - {type: event, key: 漫顶, canonical: 漫顶, forms: [漫顶]}
+  - {type: event, key: 溃坝, canonical: 溃坝, forms: [溃坝]}
+  - {type: event, key: 溃坝洪水, canonical: 溃坝洪水, forms: [溃坝洪水]}
+  - {type: dispatch, key: 防洪调度, canonical: 防洪调度, forms: [防洪调度]}
+  - {type: dispatch, key: 灌溉调度, canonical: 灌溉调度, forms: [灌溉调度]}
+  - {type: dispatch, key: 供水调度, canonical: 供水调度, forms: [供水调度]}
+  - {type: dispatch, key: 生态用水调度, canonical: 生态用水调度, forms: [生态用水调度]}
+  - {type: dispatch, key: 泥沙调度, canonical: 泥沙调度, forms: [泥沙调度]}
+  - {type: dispatch, key: 兴利调度, canonical: 兴利调度, forms: [兴利调度]}

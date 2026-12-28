@@ -56,7 +56,8 @@
                         "image": {
                             "ocr_enabled": true
                         },
-                        "video": {}
+                        "video": {},
+                        "json": {}
                     }
                 },
                 "upstream": [
@@ -218,6 +219,9 @@
                                 },
                                 {
                                     "fileFormat": "video"
+                                },
+                                {
+                                    "fileFormat": "json"
                                 }
                             ]
                         },

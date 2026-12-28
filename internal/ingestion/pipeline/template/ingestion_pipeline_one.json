@@ -63,7 +63,8 @@
                         "spreadsheet": {
                             "parse_method": "DeepDOC"
                         },
-                        "text&code": {}
+                        "text&code": {},
+                        "json": {}
                     }
                 },
                 "upstream": [
@@ -241,6 +242,9 @@
                                 },
                                 {
                                     "fileFormat": "docx"
+                                },
+                                {
+                                    "fileFormat": "json"
                                 }
                             ]
                         },

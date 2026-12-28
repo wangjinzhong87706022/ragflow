@@ -87,4 +87,9 @@ bash build.sh --go
   - consumer 从 completed/enabled 条目按 structure/mindmap variant 构造撤回范围（历史空 variant 覆盖全部 structure/mindmap），即使本批无新 bucket 也会执行旧贡献撤回。
   - 新增单元测试 `internal/ingestion/knowledge_compile/structure_incremental_test.go` 覆盖独占删除、共用重算、缺失 doc 行保留原来源/描述、grounded 撤回、未涉及行与变体/模板隔离、consumer scope 构造与空 bucket 撤回。
   - 针对性验证通过：`PATH=/usr/local/go/bin:$PATH bash build.sh --test ./internal/ingestion/knowledge_compile/... ./internal/ingestion/task/... ./internal/service/datasetartifact/... ./internal/engine/types/... ./internal/engine/elasticsearch/... ./internal/engine/opensearch/... ./internal/engine/infinity/... ./internal/engine/oceanbase/...`。
+- [x] 本地 1.1.0 产物质量回归基线固化（2026-12-28）：
+  - 新增 `docs/superpowers/research/2026-12-28-knowledge-graph-quality-regression-baseline.md`，冻结 4 篇文档 292 chunk / 515 实体 / 574 关系（doc 层）与 337 实体 / 483 关系（dataset 层）基线。
+  - 记录关系证据分级（L0/L1/L2/L3/L4a/L4b/none = 12/7/10/87/7/360/0）、关系描述接地 473/483、孤立实体 44、`scope_mismatched_rows=0`，并注明旧报告 349（60.9%）不可复现、86.5% 闸 ok 率待复核不作基线。
+  - 记录本地 ES 2026-12-28 现场 doc4 图行缺失异常（doc 层暂为 372/419，3 篇）为环境待恢复项，后续以 graph-only recompile 恢复并复核。
+  - 固化平台读侧回归要点与验证命令（evidence 原文回读、模板唯一桶选择、状态模板/别名表指纹 stale、worker 漂移拒绝）。
 - [ ] 后续迭代（本轮明确不扩展）：`failed_chunks` 独立持久化表结构、§19-§39 其余语义质量规则。

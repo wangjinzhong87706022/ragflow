@@ -58,7 +58,8 @@
                         },
                         "slides": {
                             "parse_method": "DeepDOC"
-                        }
+                        },
+                        "json": {}
                     }
                 },
                 "upstream": [
@@ -221,6 +222,9 @@
                                 {
                                     "fileFormat": "slides",
                                     "parse_method": "DeepDOC"
+                                },
+                                {
+                                    "fileFormat": "json"
                                 }
                             ]
                         },

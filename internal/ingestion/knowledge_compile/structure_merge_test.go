@@ -158,6 +158,37 @@ func TestMergeStructureDataset_RelationsNotDropped(t *testing.T) {
 	}
 }
 
+func TestMergeStructureDataset_GroundedRelationsRetained(t *testing.T) {
+	c := &Consumer{writer: &fakeWriter{}}
+	products := []kccommon.Product{
+		{Variant: kccommon.VariantStructure, DocID: "d1", Content: `{"name":"A","type":"reservoir","confidence":"verified"}`,
+			Meta: map[string]any{"kind": "entity", "name": "A", "confidence": "verified"}},
+		{Variant: kccommon.VariantStructure, DocID: "d1", Content: `{"name":"B","type":"river","confidence":"verified"}`,
+			Meta: map[string]any{"kind": "entity", "name": "B", "confidence": "verified"}},
+		{Variant: kccommon.VariantStructure, DocID: "d1", Content: `{"from":"A","to":"B","type":"located_in","description":"A 位于 B","confidence":"grounded"}`,
+			Meta: map[string]any{"kind": "relation", "from": "A", "to": "B", "relation_type": "located_in", "confidence": "grounded", "source_chunk_ids": []string{"c1"}}},
+	}
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products, StructureMergeScope{}); err != nil {
+		t.Fatalf("mergeStructureDataset: %v", err)
+	}
+	var relationBucket *StructureBucket
+	for i := range c.writer.(*fakeWriter).buckets {
+		if c.writer.(*fakeWriter).buckets[i].Type == "relation" {
+			relationBucket = &c.writer.(*fakeWriter).buckets[i]
+			break
+		}
+	}
+	if relationBucket == nil {
+		t.Fatalf("grounded relation was dropped from the dataset merge: %+v", c.writer.(*fakeWriter).buckets)
+	}
+	if relationBucket.Confidence != "grounded" {
+		t.Fatalf("relation confidence = %q, want grounded", relationBucket.Confidence)
+	}
+	if relationBucket.Description != "A 位于 B" {
+		t.Fatalf("relation description = %q, want preserved description", relationBucket.Description)
+	}
+}
+
 func TestMergeStructureDataset_NormalizesRelationIdentity(t *testing.T) {
 	c := &Consumer{writer: &fakeWriter{}}
 	products := []kccommon.Product{

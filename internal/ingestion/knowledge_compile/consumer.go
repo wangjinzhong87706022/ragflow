@@ -1816,14 +1816,9 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		to := kccommon.MetaString(p.Meta, "to")
 		fromOld, toOld := from, to
 		if kind == "relation" || (from != "" && to != "") {
-			// Dataset-level graph rows only carry relations that are grounded in
-			// source text. A relation the compiler marked "grounded" stays on the
-			// document row (visible for review) but never enters the merged graph,
-			// which is what agentic multi-hop retrieval consumes. Entities and
-			// historical rows without a confidence field are kept.
-			if structureProductConfidence(p) == "grounded" {
-				continue
-			}
+			// Grounded relations enter the merged graph with their confidence
+			// preserved; retrieval and the canvas decide how to filter or dim
+			// them instead of the merge silently dropping every edge.
 			from = strings.TrimSpace(from)
 			to = strings.TrimSpace(to)
 			fromCanonical := norm.CanonicalEndpoint(from)

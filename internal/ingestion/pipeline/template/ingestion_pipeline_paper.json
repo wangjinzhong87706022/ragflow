@@ -56,7 +56,8 @@
                         "pdf": {
                             "enable_multi_column": true,
                             "parse_method": "DeepDOC"
-                        }
+                        },
+                        "json": {}
                     }
                 },
                 "upstream": [
@@ -435,6 +436,9 @@
                                     "enable_multi_column": true,
                                     "fileFormat": "pdf",
                                     "parse_method": "DeepDOC"
+                                },
+                                {
+                                    "fileFormat": "json"
                                 }
                             ]
                         },

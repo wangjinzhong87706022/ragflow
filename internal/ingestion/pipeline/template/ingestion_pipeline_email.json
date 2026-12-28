@@ -64,7 +64,8 @@
                                 "body",
                                 "attachments"
                             ]
-                        }
+                        },
+                        "json": {}
                     }
                 },
                 "upstream": [
@@ -241,6 +242,9 @@
                                         "attachments"
                                     ],
                                     "fileFormat": "email"
+                                },
+                                {
+                                    "fileFormat": "json"
                                 }
                             ]
                         },

@@ -157,6 +157,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 		nodes, edges []map[string]any
 		batchIDs     []string
 		text         string
+		chunkTexts   map[string]string
 	}
 	extracted := make([]extractedBatch, len(batches))
 	batchErrors := make([]error, len(batches))
@@ -216,7 +217,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 			for _, text := range textByID {
 				sourceText += "\n" + text
 			}
-			extracted[i] = extractedBatch{nodes: nodes, edges: edges, batchIDs: batchIDs, text: sourceText}
+			extracted[i] = extractedBatch{nodes: nodes, edges: edges, batchIDs: batchIDs, text: sourceText, chunkTexts: textByID}
 			progressMu.Lock()
 			runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 				"%s-template: batch %d/%d done: %d entities, %d relations",
@@ -247,13 +248,26 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 			embeddable++
 		}
 	}
+	allChunkTexts := make(map[string]string)
+	for _, result := range extracted {
+		for chunkID, text := range result.chunkTexts {
+			allChunkTexts[chunkID] = text
+		}
+	}
 	rowCount := 0
 	embedded := 0
+	filterFolded := 0
 	for i, result := range extracted {
 		if len(result.batchIDs) == 0 {
 			continue
 		}
-		rows, err := buildRows(ctx, deps, cfg, result.nodes, result.edges, result.batchIDs, result.text)
+		nodes, edges := result.nodes, result.edges
+		if compileType == TypeHypergraph && len(result.chunkTexts) > 0 {
+			var folded int
+			nodes, edges, _, folded = filterGraphCandidates(nodes, edges, parserConfig, allChunkTexts)
+			filterFolded += folded
+		}
+		rows, err := buildRows(ctx, deps, cfg, nodes, edges, result.batchIDs, result.text)
 		if err != nil {
 			runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 				"%s-template: embedding failed, %d chunk(s) not compiled (%s): %s",
@@ -297,6 +311,13 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	remainingWindow.Sub(2, 4).Report(ctx, 1)
 	stats := deduper.Stats()
 	prods := common.FilterOrphanRelations(filterSelfLoopRelations(deduper.Rows()))
+	if compileType == TypeHypergraph {
+		var err error
+		prods, err = repairHeadingOrphanRelations(ctx, deps, cfg, prods, allChunkTexts)
+		if err != nil {
+			return common.Outputs{}, err
+		}
+	}
 	runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 		"%s-template: dedup done: %d row(s), %d duplicate(s) dropped",
 		compileType, len(prods), stats.DuplicatesDropped))
@@ -330,7 +351,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 
 	out := common.Outputs{
 		Products:          products,
-		DuplicatesDropped: stats.DuplicatesDropped,
+		DuplicatesDropped: stats.DuplicatesDropped + filterFolded,
 	}
 	return out, nil
 }

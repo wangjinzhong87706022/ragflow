@@ -1054,9 +1054,6 @@ func aggregateStructureDocRows(rows []map[string]interface{}, isRelation bool) (
 	descriptions := make([]string, 0, len(rows))
 	for _, row := range rows {
 		confidence := structureRowConfidence(row)
-		if isRelation && strings.EqualFold(confidence, "grounded") {
-			continue
-		}
 		if desc := structureRowDescription(row); desc != "" {
 			descriptions = append(descriptions, desc)
 		}
@@ -1067,20 +1064,8 @@ func aggregateStructureDocRows(rows []map[string]interface{}, isRelation bool) (
 			out.entityType = preferredStructureEntityType(out.entityType, structureRowEntityType(row))
 		}
 	}
-	if len(descriptions) == 0 {
-		// A row may legitimately contribute no newline segments only when it is
-		// a grounded relation, which was skipped above.
-		contributing := false
-		for _, row := range rows {
-			if isRelation && strings.EqualFold(structureRowConfidence(row), "grounded") {
-				continue
-			}
-			contributing = true
-			break
-		}
-		if !contributing {
-			return structureDocContribution{}, false
-		}
+	if len(rows) == 0 {
+		return structureDocContribution{}, false
 	}
 	out.description = strings.Join(descriptions, "\n")
 	return out, true
@@ -1139,9 +1124,6 @@ func recomputeStructureRow(primary map[string]interface{}, newBucket *StructureB
 		}
 		contrib, ok := aggregateStructureDocRows(rows, isRelation)
 		if !ok {
-			// A document-level row still exists but is grounded (or otherwise
-			// ineligible for the dataset relation): the document intentionally no
-			// longer contributes and must leave the source list.
 			continue
 		}
 		presentDocs[docID] = true

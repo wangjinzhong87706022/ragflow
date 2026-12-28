@@ -35,13 +35,35 @@ type GraphQualityCheck struct {
 	Findings []GraphQualityFinding `json:"findings"`
 }
 
-// GraphQualityRatios carries the five headline ratios (0..1).
+// GraphQualityRatios carries the headline ratios (0..1).
 type GraphQualityRatios struct {
-	EntityNameGrounded float64 `json:"entity_name_grounded"`
-	RelationGrounded   float64 `json:"relation_grounded"`
-	Verified           float64 `json:"verified"`
-	IsolatedEntities   float64 `json:"isolated_entities"`
-	NumbersGrounded    float64 `json:"numbers_grounded"`
+	EntityNameGrounded   float64 `json:"entity_name_grounded"`
+	EntityAliasGrounded  float64 `json:"entity_alias_grounded"`
+	RelationGrounded     float64 `json:"relation_grounded"`
+	RelationDescGrounded float64 `json:"relation_desc_grounded"`
+	Verified             float64 `json:"verified"`
+	IsolatedEntities     float64 `json:"isolated_entities"`
+	NumbersGrounded      float64 `json:"numbers_grounded"`
+}
+
+// GraphQualityRelationEvidence grades each relation's evidence from strongest
+// (L0) to record-only (L4b), mirroring the four-tier audit ladder:
+//
+//	L0  description matches the cited chunk verbatim
+//	L1  description matches after whitespace/case normalization
+//	L2  both endpoints occur independently in the same sentence, verbatim
+//	L3  both endpoints occur independently in the same cited chunk, verbatim
+//	L4a both endpoints occur independently in the same chunk after normalization
+//	L4b only the graph record supports the edge (no cited-text co-occurrence)
+//	None the relation lacks cited chunk text or has an empty endpoint
+type GraphQualityRelationEvidence struct {
+	L0DescriptionExact      int `json:"l0_description_exact"`
+	L1DescriptionNormalized int `json:"l1_description_normalized"`
+	L2EndpointsSameSentence int `json:"l2_endpoints_same_sentence"`
+	L3EndpointsSameChunk    int `json:"l3_endpoints_same_chunk"`
+	L4aEndpointsNormalized  int `json:"l4a_endpoints_normalized"`
+	L4bRecordOnly           int `json:"l4b_record_only"`
+	None                    int `json:"none"`
 }
 
 // GraphQualityReport is a read-only evaluation of a doc-level or dataset-level
@@ -55,30 +77,37 @@ type GraphQualityReport struct {
 	ChunksTotal     int    `json:"chunks_total"`
 	ChunksWithGraph int    `json:"chunks_with_graph"`
 
-	EntityNameGrounded   int `json:"entity_name_grounded"`
-	EntityNamesMissing   int `json:"entity_names_missing"`
-	EntityDescGrounded   int `json:"entity_desc_grounded"`
-	RelationDescGrounded int `json:"relation_desc_grounded"`
-	RelationGrounded     int `json:"relation_grounded"`
-	RelationsUngrounded  int `json:"relations_ungrounded"`
-	RelationSameChunk    int `json:"relation_endpoints_same_chunk"`
-	RelationSameSentence int `json:"relation_endpoints_same_sentence"`
-	NumbersTotal         int `json:"numbers_total"`
-	NumbersGrounded      int `json:"numbers_grounded"`
-	NumbersAbsent        int `json:"numbers_absent_from_source"`
-	SelfLoops            int `json:"self_loops"`
-	DanglingEndpoints    int `json:"dangling_endpoints"`
-	DuplicateNames       int `json:"duplicate_names"`
-	DirectionConflicts   int `json:"direction_conflicts"`
-	UnknownTypes         int `json:"unknown_types"`
-	UnknownPredicates    int `json:"unknown_predicates"`
-	OtherTypes           int `json:"other_types"`
-	IsolatedEntities     int `json:"isolated_entities"`
-	LevelAliasConflicts  int `json:"level_alias_conflicts"`
-	AliasesNotGrounded   int `json:"aliases_not_grounded"`
-	VerifiedRows         int `json:"verified_rows"`
-	GroundedRows         int `json:"grounded_rows"`
-	MissingConfidence    int `json:"missing_confidence"`
+	EntityNameGrounded      int `json:"entity_name_grounded"`
+	EntityAliasGrounded     int `json:"entity_alias_grounded"`
+	EntityNamesMissing      int `json:"entity_names_missing"`
+	EntityDescGrounded      int `json:"entity_desc_grounded"`
+	RelationDescTotal       int `json:"relation_desc_total"`
+	RelationDescEmpty       int `json:"relation_desc_empty"`
+	RelationDescGrounded    int `json:"relation_desc_grounded"`
+	RelationDescNotGrounded int `json:"relation_desc_not_grounded"`
+	RelationGrounded        int `json:"relation_grounded"`
+	RelationsUngrounded     int `json:"relations_ungrounded"`
+	RelationSameChunk       int `json:"relation_endpoints_same_chunk"`
+	RelationSameSentence    int `json:"relation_endpoints_same_sentence"`
+	NumbersTotal            int `json:"numbers_total"`
+	NumbersGrounded         int `json:"numbers_grounded"`
+	NumbersAbsent           int `json:"numbers_absent_from_source"`
+	SelfLoops               int `json:"self_loops"`
+	DanglingEndpoints       int `json:"dangling_endpoints"`
+	DuplicateNames          int `json:"duplicate_names"`
+	DirectionConflicts      int `json:"direction_conflicts"`
+	UnknownTypes            int `json:"unknown_types"`
+	UnknownPredicates       int `json:"unknown_predicates"`
+	OtherTypes              int `json:"other_types"`
+	IsolatedEntities        int `json:"isolated_entities"`
+	LevelAliasConflicts     int `json:"level_alias_conflicts"`
+	AliasesNotGrounded      int `json:"aliases_not_grounded"`
+	VerifiedRows            int `json:"verified_rows"`
+	GroundedRows            int `json:"grounded_rows"`
+	MissingConfidence       int `json:"missing_confidence"`
+	ScopeMismatchedRows     int `json:"scope_mismatched_rows"`
+
+	RelationEvidence GraphQualityRelationEvidence `json:"relation_evidence"`
 
 	ErrorCount   int `json:"error_count"`
 	WarningCount int `json:"warning_count"`
@@ -244,6 +273,21 @@ func evaluateGraphQualityRows(report *GraphQualityReport, rows []map[string]inte
 		report.Conclusion = report.GradeLabel
 	}()
 
+	// A doc-level report must not be polluted by dataset-level rows (or rows
+	// from another document), and vice versa. Filter first and disclose how
+	// many rows were out of scope instead of silently mixing them.
+	if report.Scope != "" {
+		scoped := make([]map[string]interface{}, 0, len(rows))
+		for _, row := range rows {
+			if graphRowMatchesQualityScope(row, report.Scope, report.DocumentID) {
+				scoped = append(scoped, row)
+				continue
+			}
+			report.ScopeMismatchedRows++
+		}
+		rows = scoped
+	}
+
 	allTexts := make([]string, 0, len(chunkTexts))
 	for _, text := range chunkTexts {
 		allTexts = append(allTexts, text)
@@ -269,7 +313,11 @@ func evaluateGraphQualityRows(report *GraphQualityReport, rows []map[string]inte
 	entityNames := map[string]bool{}
 	entityTypes := map[string]string{}
 	seenNames := make([]string, 0, len(entities))
+	rawNames := make([]string, 0, len(entities))
 	for _, ent := range entities {
+		if name := strings.TrimSpace(ent.name); name != "" {
+			rawNames = append(rawNames, name)
+		}
 		if ent.nameKey == "" {
 			continue
 		}
@@ -280,6 +328,7 @@ func evaluateGraphQualityRows(report *GraphQualityReport, rows []map[string]inte
 		seenNames = append(seenNames, ent.nameKey)
 	}
 	longerNames := graphLongerNameIndex(seenNames)
+	rawLongerNames := graphLongerNameIndex(rawNames)
 
 	// Confidence is counted on every graph row, independent of entity/relation.
 	for _, row := range rows {
@@ -314,8 +363,26 @@ func evaluateGraphQualityRows(report *GraphQualityReport, rows []map[string]inte
 
 		cited := graphRowCitedChunks(ent.payload, ent.row, chunkTexts)
 		if ent.nameKey == "" || !graphTextsContain(cited, ent.nameKey) {
-			report.EntityNamesMissing++
-			collector.add("entity_name_not_grounded", "error", "名称不在引用块", ent.name, "", "实体规范名没有出现在它引用的原文块里")
+			// The canonical name may be a normalized form of a phrase that does
+			// appear in the source. A grounded alias/normalized_from form counts
+			// separately as alias-grounded rather than as a missing name.
+			aliasGrounded := false
+			for _, alias := range ent.aliases {
+				aliasKey := graphNorm(alias)
+				if aliasKey == "" || aliasKey == ent.nameKey {
+					continue
+				}
+				if graphTextsContain(cited, aliasKey) {
+					aliasGrounded = true
+					break
+				}
+			}
+			if aliasGrounded {
+				report.EntityAliasGrounded++
+			} else {
+				report.EntityNamesMissing++
+				collector.add("entity_name_not_grounded", "error", "名称不在引用块", ent.name, "", "实体规范名没有出现在它引用的原文块里")
+			}
 		} else {
 			report.EntityNameGrounded++
 		}
@@ -394,12 +461,19 @@ func evaluateGraphQualityRows(report *GraphQualityReport, rows []map[string]inte
 		}
 
 		desc := strings.TrimSpace(graphStr(payload["description"]))
+		report.RelationDescTotal++
+		if desc == "" {
+			report.RelationDescEmpty++
+		} else if graphDescriptionGrounded(desc, cited) {
+			report.RelationDescGrounded++
+		} else {
+			report.RelationDescNotGrounded++
+		}
 		if desc != "" {
-			if graphCoverage(desc, combinedNorm) >= 0.5 {
-				report.RelationDescGrounded++
-			}
 			graphCheckDescriptionNumbers(report, collector, cited, desc, "", rel)
 		}
+
+		graphClassifyRelationEvidence(report, cited, desc, from, to, fromKey, toKey, longerNames, rawLongerNames)
 
 		if allowedPredicates != nil && !allowedPredicates[predicate] {
 			report.UnknownPredicates++
@@ -540,6 +614,128 @@ func graphTextsContain(texts []string, needleNorm string) bool {
 	for _, text := range texts {
 		if strings.Contains(graphNorm(text), needleNorm) {
 			return true
+		}
+	}
+	return false
+}
+
+func graphRowMatchesQualityScope(row map[string]interface{}, scope, documentID string) bool {
+	actualScope := strings.ToLower(strings.TrimSpace(common.FirstEngineString(row["scope_kwd"])))
+	if actualScope != strings.ToLower(strings.TrimSpace(scope)) {
+		return false
+	}
+	if documentID != "" && strings.TrimSpace(common.FirstEngineString(row["doc_id"])) != documentID {
+		return false
+	}
+	return true
+}
+
+// graphDescriptionGrounded reports whether a description is grounded in the
+// row's cited chunks: its bigram coverage must reach 0.5 AND every number it
+// mentions must appear in the cited text.
+func graphDescriptionGrounded(desc string, cited []string) bool {
+	desc = strings.TrimSpace(desc)
+	if desc == "" || len(cited) == 0 {
+		return false
+	}
+	citedNorm := graphNorm(strings.Join(cited, "\n"))
+	if graphCoverage(desc, citedNorm) < 0.5 {
+		return false
+	}
+	sourceNumbers := map[string]bool{}
+	for _, text := range cited {
+		for _, raw := range graphNumberPattern.FindAllString(text, -1) {
+			sourceNumbers[graphNormalizeNumber(raw)] = true
+		}
+	}
+	for _, raw := range graphNumberPattern.FindAllString(desc, -1) {
+		if !sourceNumbers[graphNormalizeNumber(raw)] {
+			return false
+		}
+	}
+	return true
+}
+
+func graphClassifyRelationEvidence(report *GraphQualityReport, cited []string, desc, from, to, fromKey, toKey string, longerNames, rawLongerNames map[string][]string) {
+	from = strings.TrimSpace(from)
+	to = strings.TrimSpace(to)
+	if len(cited) == 0 || from == "" || to == "" {
+		report.RelationEvidence.None++
+		return
+	}
+	if desc != "" {
+		for _, text := range cited {
+			if strings.Contains(text, desc) {
+				report.RelationEvidence.L0DescriptionExact++
+				return
+			}
+		}
+		if graphTextsContain(cited, graphNorm(desc)) {
+			report.RelationEvidence.L1DescriptionNormalized++
+			return
+		}
+	}
+	if graphRelationInSentenceRaw(cited, from, to, rawLongerNames) {
+		report.RelationEvidence.L2EndpointsSameSentence++
+		return
+	}
+	if graphRelationInChunkRaw(cited, from, to, rawLongerNames) {
+		report.RelationEvidence.L3EndpointsSameChunk++
+		return
+	}
+	if graphRelationInChunk(cited, fromKey, toKey, longerNames) {
+		report.RelationEvidence.L4aEndpointsNormalized++
+		return
+	}
+	report.RelationEvidence.L4bRecordOnly++
+}
+
+func graphTextContainsIndependentRawName(text, name string, longerNames map[string][]string) bool {
+	if name == "" {
+		return false
+	}
+	longs := longerNames[name]
+	offset := 0
+	for {
+		idx := strings.Index(text[offset:], name)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(name)
+		if !graphOccurrenceCoveredByLonger(text, start, end, longs) {
+			return true
+		}
+		offset = start + 1
+	}
+}
+
+func graphRelationInChunkRaw(texts []string, from, to string, longerNames map[string][]string) bool {
+	if from == "" || to == "" {
+		return false
+	}
+	for _, text := range texts {
+		if graphTextContainsIndependentRawName(text, from, longerNames) &&
+			graphTextContainsIndependentRawName(text, to, longerNames) {
+			return true
+		}
+	}
+	return false
+}
+
+func graphRelationInSentenceRaw(texts []string, from, to string, longerNames map[string][]string) bool {
+	if from == "" || to == "" {
+		return false
+	}
+	for _, text := range texts {
+		for _, sentence := range graphSentencePattern.Split(text, -1) {
+			if sentence == "" {
+				continue
+			}
+			if graphTextContainsIndependentRawName(sentence, from, longerNames) &&
+				graphTextContainsIndependentRawName(sentence, to, longerNames) {
+				return true
+			}
 		}
 	}
 	return false
@@ -858,11 +1054,13 @@ func graphQualityRatios(r *GraphQualityReport) GraphQualityRatios {
 		numbersGrounded = float64(r.NumbersGrounded) / float64(r.NumbersTotal)
 	}
 	return GraphQualityRatios{
-		EntityNameGrounded: graphRatio(r.EntityNameGrounded, r.TotalEntities),
-		RelationGrounded:   graphRatio(r.RelationGrounded, r.TotalRelations),
-		Verified:           graphRatio(r.VerifiedRows, rows),
-		IsolatedEntities:   graphRatio(r.IsolatedEntities, r.TotalEntities),
-		NumbersGrounded:    graphRoundRatio(numbersGrounded),
+		EntityNameGrounded:   graphRatio(r.EntityNameGrounded, r.TotalEntities),
+		EntityAliasGrounded:  graphRatio(r.EntityAliasGrounded, r.TotalEntities),
+		RelationGrounded:     graphRatio(r.RelationGrounded, r.TotalRelations),
+		RelationDescGrounded: graphRatio(r.RelationDescGrounded, r.TotalRelations),
+		Verified:             graphRatio(r.VerifiedRows, rows),
+		IsolatedEntities:     graphRatio(r.IsolatedEntities, r.TotalEntities),
+		NumbersGrounded:      graphRoundRatio(numbersGrounded),
 	}
 }
 

@@ -59,7 +59,8 @@
                             "column_roles": {},
                             "column_names": []
                         },
-                        "text&code": {}
+                        "text&code": {},
+                        "json": {}
                     }
                 },
                 "upstream": [
@@ -182,6 +183,9 @@
                                 },
                                 {
                                     "fileFormat": "text&code"
+                                },
+                                {
+                                    "fileFormat": "json"
                                 }
                             ]
                         },

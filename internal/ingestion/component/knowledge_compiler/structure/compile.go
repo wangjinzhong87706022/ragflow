@@ -351,6 +351,9 @@ func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, 
 	rows := make([]common.Product, 0, len(specs))
 	for i, s := range specs {
 		confidence := payloadConfidence(s.payload, sourceText)
+		if existing := strings.TrimSpace(stringOf(s.payload["confidence"])); existing != "" {
+			confidence = existing
+		}
 		if s.payload == nil {
 			s.payload = map[string]any{}
 		}

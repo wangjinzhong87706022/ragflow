@@ -29,6 +29,29 @@ func TestProjectEntity_FromPayload(t *testing.T) {
 	}
 }
 
+// TestProjectEntity_ExposesAliasesAndNormalizedFrom verifies the read-side
+// projection keeps the canonical-name provenance needed for alias-first
+// evidence mapping.
+func TestProjectEntity_ExposesAliasesAndNormalizedFrom(t *testing.T) {
+	row := map[string]interface{}{
+		"content_with_weight":  `{"name":"灌溉调度","type":"dispatch","aliases":["灌溉","调度"],"normalized_from":["灌溉调度"],"confidence":"verified"}`,
+		"graph_confidence_kwd": "verified",
+	}
+	n := projectEntity(row)
+	if n == nil {
+		t.Fatal("projectEntity returned nil")
+	}
+	if got, _ := n["aliases"].([]string); !reflect.DeepEqual(got, []string{"灌溉", "调度"}) {
+		t.Errorf("aliases = %v, want [灌溉 调度]", got)
+	}
+	if got, _ := n["normalized_from"].([]string); !reflect.DeepEqual(got, []string{"灌溉调度"}) {
+		t.Errorf("normalized_from = %v, want [灌溉调度]", got)
+	}
+	if n["confidence"] != "verified" {
+		t.Errorf("confidence = %v, want verified", n["confidence"])
+	}
+}
+
 // TestProjectEntity_RejectsInvalidName verifies sentinel/empty names are dropped.
 func TestProjectEntity_RejectsInvalidName(t *testing.T) {
 	for _, payload := range []string{`{"name":""}`, `{"name":"unknown"}`} {
@@ -38,9 +61,14 @@ func TestProjectEntity_RejectsInvalidName(t *testing.T) {
 	}
 }
 
-// TestProjectRelation_FromPayload verifies the relation projection.
+// TestProjectRelation_FromPayload verifies the relation projection, including
+// the stored evidence fields that the public API must not drop.
 func TestProjectRelation_FromPayload(t *testing.T) {
-	row := map[string]interface{}{"content_with_weight": `{"from":"NVIDIA","to":"GPU","type":"child"}`}
+	row := map[string]interface{}{
+		"content_with_weight":  `{"from":"NVIDIA","to":"GPU","type":"child","description":"NVIDIA makes GPU","source_chunk_ids":["c1","c2"],"confidence":"grounded"}`,
+		"source_chunk_ids":     []string{"c1"},
+		"graph_confidence_kwd": "grounded",
+	}
 	r := projectRelation(row)
 	if r == nil {
 		t.Fatal("projectRelation returned nil")
@@ -48,19 +76,36 @@ func TestProjectRelation_FromPayload(t *testing.T) {
 	if r["from"] != "NVIDIA" || r["to"] != "GPU" || r["type"] != "child" {
 		t.Errorf("relation = %v, want {NVIDIA GPU child}", r)
 	}
+	if r["description"] != "NVIDIA makes GPU" {
+		t.Errorf("description = %v, want NVIDIA makes GPU", r["description"])
+	}
+	if chunks, _ := r["source_chunk_ids"].([]string); !reflect.DeepEqual(chunks, []string{"c1", "c2"}) {
+		t.Errorf("source_chunk_ids = %v, want [c1 c2]", chunks)
+	}
+	if r["confidence"] != "grounded" {
+		t.Errorf("confidence = %v, want grounded", r["confidence"])
+	}
 }
 
 // TestProjectRelation_FallsBackToKwdColumns verifies the authoritative *_entity_kwd
 // columns are used when the payload has no from/to.
 func TestProjectRelation_FallsBackToKwdColumns(t *testing.T) {
 	row := map[string]interface{}{
-		"content_with_weight": `{"type":"related"}`,
-		"from_entity_kwd":     "NVIDIA",
-		"to_entity_kwd":       "GPU",
+		"content_with_weight":  `{"type":"related","description":"fallback desc","source_chunk_ids":["c9"]}`,
+		"from_entity_kwd":      "NVIDIA",
+		"to_entity_kwd":        "GPU",
+		"source_chunk_ids":     []string{"c9"},
+		"graph_confidence_kwd": "verified",
 	}
 	r := projectRelation(row)
 	if r == nil || r["from"] != "NVIDIA" || r["to"] != "GPU" || r["type"] != "related" {
 		t.Errorf("relation = %v, want {NVIDIA GPU related}", r)
+	}
+	if r["description"] != "fallback desc" || r["confidence"] != "verified" {
+		t.Errorf("fallback evidence fields = %v, want description/confidence preserved", r)
+	}
+	if chunks, _ := r["source_chunk_ids"].([]string); !reflect.DeepEqual(chunks, []string{"c9"}) {
+		t.Errorf("fallback source_chunk_ids = %v, want [c9]", chunks)
 	}
 }
 

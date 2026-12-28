@@ -61,7 +61,8 @@
                             "parse_method": "DeepDOC",
                             "remove_toc": true
                         },
-                        "text&code": {}
+                        "text&code": {},
+                        "json": {}
                     }
                 },
                 "upstream": [
@@ -454,6 +455,9 @@
                                 },
                                 {
                                     "fileFormat": "docx"
+                                },
+                                {
+                                    "fileFormat": "json"
                                 }
                             ]
                         },

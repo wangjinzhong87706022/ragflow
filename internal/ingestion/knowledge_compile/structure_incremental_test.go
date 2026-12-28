@@ -480,7 +480,7 @@ func TestWriteMergedStructureRetractsGroundedRelation(t *testing.T) {
 	}
 }
 
-func TestWriteMergedStructureGroundedOtherDocRowIsNotASource(t *testing.T) {
+func TestWriteMergedStructureGroundedOtherDocRowIsRetained(t *testing.T) {
 	kb := "kb1"
 	existing := datasetRelationRow(t, kb, "tpl1", "A", "B", "part_of", "A rel\nB rel", "graph", "knowledge_graph", []string{"docA", "docB"}, []string{"cA", "cB"}, "")
 	groundedDocA := docRelationRow(t, "docA", kb, "tpl1", "A", "B", "part_of", "A grounded", "graph", "knowledge_graph", []string{"cA"}, "grounded")
@@ -493,8 +493,19 @@ func TestWriteMergedStructureGroundedOtherDocRowIsNotASource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WriteMergedStructure: %v", err)
 	}
-	if rows := engineDatasetRows(eng, "relation"); len(rows) != 0 {
-		t.Fatalf("relation whose remaining doc only has grounded edge should be deleted, got %+v", rows)
+	rows := engineDatasetRows(eng, "relation")
+	if len(rows) != 1 {
+		t.Fatalf("grounded relation from docA should remain in the merged graph, got %+v", rows)
+	}
+	row := rows[0]
+	if got := sortedStrings(firstStringSlice(row["source_doc_ids"])); got != "docA" {
+		t.Fatalf("relation sources = %q, want docA", got)
+	}
+	if got := fmt.Sprint(row["graph_confidence_kwd"]); got != "grounded" {
+		t.Fatalf("confidence = %q, want grounded", got)
+	}
+	if desc := fmt.Sprint(structureRowPayload(row)["description"]); desc != "A grounded" {
+		t.Fatalf("relation description = %q, want A grounded", desc)
 	}
 }
 

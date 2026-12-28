@@ -206,7 +206,7 @@ func renderTypeFields(fields []any, lang, kind string, extraFields []any) (strin
 	if kind == "relation" {
 		skeleton = `{ "type": "<one of: ` + oneOf + `>", "source": "<known entity name>", "target": "<known entity name>", "description": "<evidence or relation description>", "source_chunk_ids": ["<source chunk id>", ...]` + extraSuffix + ` }`
 	} else {
-		skeleton = `{ "type": "<one of: ` + oneOf + `>", "name": "<exact extracted item text>", "description": "<evidence, definition, or detail from the source>", "source_chunk_ids": ["<source chunk id>", ...]` + extraSuffix + ` }`
+		skeleton = `{ "type": "<one of: ` + oneOf + `>", "name": "<exact extracted item text>", "aliases": ["<other surface form>", ...], "description": "<evidence, definition, or detail from the source>", "source_chunk_ids": ["<source chunk id>", ...]` + extraSuffix + ` }`
 	}
 	return strings.Join(lines, "\n"), skeleton
 }
@@ -274,12 +274,20 @@ func HypergraphPrompts(parserConfig map[string]any, lang string) (nodePrompt, ed
 		relFieldsText, relSkel = renderFields(relFields, lang)
 	}
 
+	alignmentSection := ""
+	if strings.Contains(globalRules, "reservoir_alignment.yaml") {
+		alignmentSection = "## Entity Alignment:\n" + alignmentPrompt()
+	}
+
 	var nodeParts []string
 	if target != "" {
 		nodeParts = append(nodeParts, "# Role and Task:\n"+target)
 	}
 	if globalRules != "" {
 		nodeParts = append(nodeParts, "## Global Rules:\n"+globalRules)
+	}
+	if alignmentSection != "" {
+		nodeParts = append(nodeParts, alignmentSection)
 	}
 	if rulesE != "" {
 		nodeParts = append(nodeParts, "## Entity Extraction Rules:\n"+rulesE)
@@ -309,6 +317,9 @@ func HypergraphPrompts(parserConfig map[string]any, lang string) (nodePrompt, ed
 	}
 	if globalRules != "" {
 		edgeParts = append(edgeParts, "## Global Rules:\n"+globalRules)
+	}
+	if alignmentSection != "" {
+		edgeParts = append(edgeParts, alignmentSection)
 	}
 	if rulesR != "" {
 		edgeParts = append(edgeParts, "## Relation Extraction Rules:\n"+rulesR)
