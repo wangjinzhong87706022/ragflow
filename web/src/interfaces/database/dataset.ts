@@ -80,6 +80,7 @@ interface Parserconfig {
   from_page?: number;
   to_page?: number;
   image_context_size: number;
+  table_vision_enhance?: boolean;
   layout_recognize: string;
   llm_id: string;
   metadata?: any;
