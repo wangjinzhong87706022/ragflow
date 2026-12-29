@@ -103,7 +103,7 @@ function MessageItem({
   nickname,
 }: IProps) {
   const { theme } = useTheme();
-  const t = useTranslate('chat');
+  const { t } = useTranslate('chat');
   const isAssistant = item.role === MessageType.Assistant;
   const isUser = item.role === MessageType.User;
   const [showThinking, setShowThinking] = useState(false);
