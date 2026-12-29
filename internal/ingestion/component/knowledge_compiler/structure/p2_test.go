@@ -42,7 +42,7 @@ func TestP2AlignmentCanonicalAndVerdict(t *testing.T) {
 	}
 
 	payload := map[string]any{"type": "organization", "name": "枢纽管理站", "description": "原文出处"}
-	canonicalizeEntityPayload(payload)
+	canonicalizeEntityPayload(payload, "")
 	if payload["name"] != "桃曲坡水库枢纽管理站" {
 		t.Errorf("canonicalizeEntityPayload name = %v", payload["name"])
 	}
@@ -81,7 +81,7 @@ func TestP2SplitMergedFloodLimit(t *testing.T) {
 	}
 	item := map[string]any{
 		"type": "constraint", "name": "汛限水位",
-		"description": "水位786.80米，对应库容1.2亿立方米；水位788.00米，对应库容1.5亿立方米",
+		"description":      "水位786.80米，对应库容1.2亿立方米；水位788.00米，对应库容1.5亿立方米",
 		"source_chunk_ids": []string{"c1"},
 	}
 	pieces := splitMergedFloodLimit(item, chunks["c1"], "name", chunks)
@@ -259,10 +259,10 @@ func TestP2MergeAlignmentShortCircuit(t *testing.T) {
 
 func TestP2PromptIncludesAliasesAndAlignment(t *testing.T) {
 	cfg := map[string]any{
-		"kind":        "knowledge_graph",
+		"kind":         "knowledge_graph",
 		"global_rules": "引用 reservoir_alignment.yaml 的实体对齐表。",
-		"entity":      map[string]any{"fields": []any{map[string]any{"type": "organization"}}},
-		"relation":    map[string]any{"fields": []any{map[string]any{"type": "governs"}}},
+		"entity":       map[string]any{"fields": []any{map[string]any{"type": "organization"}}},
+		"relation":     map[string]any{"fields": []any{map[string]any{"type": "governs"}}},
 	}
 	node, edge := HypergraphPrompts(cfg, "en")
 	if !strings.Contains(node, `"aliases": ["<other surface form>", ...]`) {
@@ -275,13 +275,114 @@ func TestP2PromptIncludesAliasesAndAlignment(t *testing.T) {
 		t.Errorf("alignment prompt content missing")
 	}
 	plain := map[string]any{
-		"kind":        "knowledge_graph",
+		"kind":         "knowledge_graph",
 		"global_rules": "no alignment table",
-		"entity":      map[string]any{"fields": []any{map[string]any{"type": "organization"}}},
-		"relation":    map[string]any{"fields": []any{map[string]any{"type": "governs"}}},
+		"entity":       map[string]any{"fields": []any{map[string]any{"type": "organization"}}},
+		"relation":     map[string]any{"fields": []any{map[string]any{"type": "governs"}}},
 	}
 	nodePlain, edgePlain := HypergraphPrompts(plain, "en")
 	if strings.Contains(nodePlain, "## Entity Alignment:") || strings.Contains(edgePlain, "## Entity Alignment:") {
 		t.Errorf("alignment section should only be injected when global rules reference the table")
+	}
+	section := map[string]any{
+		"kind":         "knowledge_graph",
+		"global_rules": "对齐细则见全局规则的【对齐与归一化】小节。",
+		"entity":       map[string]any{"fields": []any{map[string]any{"type": "organization"}}},
+		"relation":     map[string]any{"fields": []any{map[string]any{"type": "governs"}}},
+	}
+	nodeSection, edgeSection := HypergraphPrompts(section, "en")
+	if !strings.Contains(nodeSection, "## Entity Alignment:") || !strings.Contains(edgeSection, "## Entity Alignment:") {
+		t.Errorf("alignment section must also be injected when global rules reference its heading")
+	}
+}
+
+func TestP2CanonicalizeKeepsUngroundedSurfaceForm(t *testing.T) {
+	payload := map[string]any{
+		"type": "constraint", "name": "主汛期",
+		"description": "主汛期定为7、8、9月份，限制水位786.80m",
+	}
+	cited := "主汛期定为7、8、9月份，限制水位786.80m;次汛期定为6、10月份，限制水位788.00m"
+	canonicalizeEntityPayload(payload, cited)
+	if payload["name"] != "主汛期" {
+		t.Fatalf("ungrounded canonical rename must not happen, name = %v", payload["name"])
+	}
+	if containsString(payloadAliases(payload), "主汛期汛限水位") {
+		t.Errorf("synthesized canonical must not be stored as an alias: %v", payload["aliases"])
+	}
+}
+
+func TestP2EntityAliasesKeepsGroundedShortAlias(t *testing.T) {
+	item := map[string]any{
+		"type": "organization", "name": "铜川市水务局水防中心",
+		"aliases": []string{"水防中"},
+	}
+	got := entityAliases(item, "由水防中负责组织防汛抢险。")
+	if !containsString(got, "水防中") {
+		t.Fatalf("grounded short alias was dropped: %v", got)
+	}
+	if dropped := entityAliases(item, "与本市无关的文本。"); containsString(dropped, "水防中") {
+		t.Fatalf("ungrounded short alias must be dropped: %v", dropped)
+	}
+}
+
+func TestP2AnchorEntityCitationsShrinksAndFallsBack(t *testing.T) {
+	chunks := map[string]string{
+		"c1": "Alpha 负责防汛。",
+		"c2": "无关段落。",
+		"c3": "Alpha 再次出现。",
+	}
+	item := map[string]any{"name": "Alpha", "source_chunk_ids": []string{"c1", "c2"}}
+	got := anchorEntityCitations(item, chunks, "name")
+	if len(got) != 1 || got[0] != "c1" {
+		t.Fatalf("anchored citations = %v, want only supporting c1", got)
+	}
+	unsupported := map[string]any{"name": "Alpha", "source_chunk_ids": []string{"c2"}}
+	got = anchorEntityCitations(unsupported, chunks, "name")
+	if !containsString(got, "c1") || !containsString(got, "c3") {
+		t.Fatalf("fallback inference should find supporting chunks, got %v", got)
+	}
+}
+
+func TestP2HeadingOrphanSkipsForbiddenPairs(t *testing.T) {
+	allow := func(relType string) string {
+		if relType == "" {
+			return ""
+		}
+		return relType
+	}
+	if relType, _ := relTypeForHeadingOrphan("response_stage", "response_stage", allow); relType != "" {
+		t.Fatalf("forbidden response_stage pair must be skipped, got %q", relType)
+	}
+	if relType, _ := relTypeForHeadingOrphan("person", "person", allow); relType != "" {
+		t.Fatalf("person under non-organization heading must be skipped, got %q", relType)
+	}
+	if relType, _ := relTypeForHeadingOrphan("person", "organization", allow); relType != "member_of" {
+		t.Fatalf("person under organization heading = %q, want member_of", relType)
+	}
+}
+
+func TestP2RelationCitationsTiedToEvidenceChunk(t *testing.T) {
+	chunks := map[string]string{
+		"c1": "Alpha 单独出现。",
+		"c2": "Alpha 触发 Beta 启动响应。",
+	}
+	parserConfig := map[string]any{
+		"relation": map[string]any{"fields": []any{map[string]any{"type": "triggers"}, map[string]any{"type": "other"}}},
+	}
+	nodes := []map[string]any{
+		{"type": "event", "name": "Alpha", "source_chunk_ids": []string{"c1", "c2"}},
+		{"type": "measure", "name": "Beta", "source_chunk_ids": []string{"c2"}},
+	}
+	edges := []map[string]any{{
+		"type": "triggers", "source": "Alpha", "target": "Beta",
+		"source_chunk_ids": []string{"c1", "c2"},
+	}}
+	_, relations, _, _ := filterGraphCandidates(nodes, edges, parserConfig, chunks)
+	if len(relations) != 1 {
+		t.Fatalf("expected 1 relation, got %d", len(relations))
+	}
+	cited := rawAliases(relations[0]["source_chunk_ids"])
+	if len(cited) != 1 || cited[0] != "c2" {
+		t.Fatalf("relation citations = %v, want evidence chunk c2", cited)
 	}
 }

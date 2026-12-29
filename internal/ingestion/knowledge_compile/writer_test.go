@@ -273,6 +273,71 @@ func TestWriteMergedStructureMigratesTypeScopedEntityID(t *testing.T) {
 	}
 }
 
+func TestWriteMergedStructurePersistsEntityAliases(t *testing.T) {
+	eng := &fakeEngine{engineType: "infinity"}
+	w := engineWriter{eng: eng}
+	if err := w.WriteMergedStructure(context.Background(), "t1", "kb1", []StructureBucket{{
+		Name: "铜川市水务局水防中心", Type: "organization", Description: "防汛机构",
+		Aliases:    []string{"市水防中心", "铜川水防中心"},
+		CompileKwd: "knowledge_graph", TemplateKind: "knowledge_graph",
+	}}, StructureMergeScope{}); err != nil {
+		t.Fatalf("WriteMergedStructure: %v", err)
+	}
+	for _, row := range eng.insertedChunks {
+		if row["type_kwd"] != "entity" {
+			continue
+		}
+		payload, _ := row["content_with_weight"].(string)
+		for _, alias := range []string{"市水防中心", "铜川水防中心"} {
+			if !strings.Contains(payload, `"`+alias+`"`) {
+				t.Errorf("entity payload missing alias %q: %s", alias, payload)
+			}
+		}
+		return
+	}
+	t.Fatal("inserted rows contain no entity")
+}
+
+func TestWriteMergedStructureRecomputesAliasesFromExistingAndNew(t *testing.T) {
+	oldID := "dataset_structure_alias_entity"
+	eng := &fakeEngine{engineType: "infinity", searchChunks: []map[string]interface{}{
+		{
+			"id":                            oldID,
+			"compile_kwd":                   "hypergraph",
+			"compilation_template_ids":      []string{"tpl1"},
+			"compilation_template_kind_kwd": "knowledge_graph",
+			"type_kwd":                      "entity",
+			"name_kwd":                      "铜川市水务局水防中心",
+			"entity_type_kwd":               "organization",
+			"content_with_weight":           `{"name":"铜川市水务局水防中心","type":"organization","description":"existing","aliases":["市水防中心"]}`,
+			"source_doc_ids":                []string{"d1"},
+			"source_chunk_ids":              []string{"c1"},
+		},
+	}}
+	w := engineWriter{eng: eng}
+	err := w.WriteMergedStructure(context.Background(), "t1", "kb1", []StructureBucket{{
+		Name: "铜川市水务局水防中心", Type: "organization", Description: "incoming",
+		Aliases: []string{"铜川水防中心"}, CompileKwd: "hypergraph", TemplateID: "tpl1",
+		TemplateKind: "knowledge_graph", SourceDocIDs: []string{"d2"}, SourceChunkIDs: []string{"c2"},
+	}}, StructureMergeScope{})
+	if err != nil {
+		t.Fatalf("WriteMergedStructure: %v", err)
+	}
+	for _, row := range eng.insertedChunks {
+		if row["type_kwd"] != "entity" {
+			continue
+		}
+		payload, _ := row["content_with_weight"].(string)
+		for _, alias := range []string{"市水防中心", "铜川水防中心"} {
+			if !strings.Contains(payload, `"`+alias+`"`) {
+				t.Errorf("recomputed entity payload missing alias %q: %s", alias, payload)
+			}
+		}
+		return
+	}
+	t.Fatal("recomputed rows contain no entity")
+}
+
 func TestWriteMergedStructureKeepsEntityKeywordLowercase(t *testing.T) {
 	eng := &fakeEngine{engineType: "infinity"}
 	w := engineWriter{eng: eng}

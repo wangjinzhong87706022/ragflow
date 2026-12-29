@@ -1,12 +1,24 @@
 package common
 
 // EstimateTokens is a lightweight, dependency-free token estimate used when no
-// real Tokenizer is injected (≈4 chars/token, matching common LLM tokenizers'
-// order of magnitude). Production wiring should inject a real Tokenizer.
+// real Tokenizer is injected. ASCII text is counted at ~4 chars/token; non-ASCII
+// runes (CJK, full-width punctuation, Roman numerals) are counted one token per
+// rune because dividing UTF-8 byte length by four underestimates them badly.
 func EstimateTokens(s string) int {
-	n := (len(s) + 3) / 4
-	if n == 0 {
+	if s == "" {
 		return 0
+	}
+	ascii, other := 0, 0
+	for _, r := range s {
+		if r < 0x80 {
+			ascii++
+		} else {
+			other++
+		}
+	}
+	n := (ascii+3)/4 + other
+	if n == 0 {
+		return 1
 	}
 	return n
 }

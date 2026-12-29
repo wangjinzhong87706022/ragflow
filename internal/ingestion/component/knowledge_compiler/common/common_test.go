@@ -11,6 +11,21 @@ import (
 	"ragflow/internal/agent/runtime"
 )
 
+func TestEstimateTokensCJKAndASCII(t *testing.T) {
+	cases := map[string]int{
+		"":        0,
+		"abcd":    1,
+		"abcde":   2,
+		"主汛期汛限水位": 7,
+		"ab主汛期":   4,
+	}
+	for input, want := range cases {
+		if got := EstimateTokens(input); got != want {
+			t.Errorf("EstimateTokens(%q) = %d, want %d", input, got, want)
+		}
+	}
+}
+
 func TestRetryFailureReporterCoalescesRepeatedErrors(t *testing.T) {
 	reporter := RetryFailureReporter{}
 	err := errors.New("429 rate limit")

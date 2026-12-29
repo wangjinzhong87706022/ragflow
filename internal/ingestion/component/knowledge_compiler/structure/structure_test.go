@@ -1034,6 +1034,40 @@ func TestStructureEmbedMessageUsesEmbeddableTotal(t *testing.T) {
 // TestStructureBatchCap locks the STRUCT_MAX_CHUNKS_PER_BATCH env override:
 // invalid or non-positive values disable the cap (return 0), and a positive
 // value sets the cap.
+func TestStructureBatchTokenCap(t *testing.T) {
+	const key = "STRUCT_MAX_TOKENS_PER_BATCH"
+	cases := []struct {
+		name string
+		set  string
+		want int
+	}{
+		{"unset", "", structureDefaultBatchTokens},
+		{"zero disables", "0", 0},
+		{"negative disables", "-1", 0},
+		{"positive", "8000", 8000},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			orig, had := os.LookupEnv(key)
+			if c.set == "" {
+				os.Unsetenv(key)
+			} else {
+				os.Setenv(key, c.set)
+			}
+			t.Cleanup(func() {
+				if had {
+					os.Setenv(key, orig)
+				} else {
+					os.Unsetenv(key)
+				}
+			})
+			if got := structureBatchTokenCap(); got != c.want {
+				t.Fatalf("structureBatchTokenCap() = %d, want %d (env=%q)", got, c.want, c.set)
+			}
+		})
+	}
+}
+
 func TestStructureBatchCap(t *testing.T) {
 	const key = "STRUCT_MAX_CHUNKS_PER_BATCH"
 	cases := []struct {

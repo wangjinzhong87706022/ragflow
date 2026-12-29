@@ -82,6 +82,22 @@ func structureBatchCap() int {
 	return v
 }
 
+// structureDefaultBatchTokens caps one extraction batch even when the model
+// context window is much larger. Packing a whole 30k-token document into one
+// call dilutes attention and risks hitting the model's generation cap; smaller
+// batches keep entity/relation output complete and within max_output.
+const structureDefaultBatchTokens = 12000
+
+// structureBatchTokenCap returns the per-batch token cap. Defaults to
+// structureDefaultBatchTokens; set STRUCT_MAX_TOKENS_PER_BATCH<=0 to disable.
+func structureBatchTokenCap() int {
+	v := appcommon.GetEnvInt("STRUCT_MAX_TOKENS_PER_BATCH", structureDefaultBatchTokens)
+	if v <= 0 {
+		return 0
+	}
+	return v
+}
+
 // Run executes the structure variant:
 //  1. MAP — per-batch two-stage (node → edge) extraction, parallel across
 //     batches, results kept in batch order (mirrors _run_chunked_pipeline).
@@ -123,11 +139,14 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	gateMode := EvidenceGateMode(parserConfig)
 
 	// ---- MAP ----
-	// Prompt overhead is counted the same way does: the larger of the
-	// two stage prompts, subtracted from the window-derived input budget. The
-	// tokenizer is optional (offline tests wire none) — without it the
-	// overhead is 0 and PackBatches degrades to per-chunk counting.
-	promptOverhead := 0
+	// Prompt overhead is the larger of the two stage prompts, subtracted from
+	// the window-derived input budget. The tokenizer is optional (offline tests
+	// wire none); without it both the overhead and PackBatches use the
+	// dependency-free estimate.
+	promptOverhead := common.EstimateTokens(nodePrompt)
+	if t := common.EstimateTokens(edgePromptTmpl); t > promptOverhead {
+		promptOverhead = t
+	}
 	if deps.Tokenizer != nil {
 		promptOverhead = deps.Tokenizer.NumTokens(nodePrompt)
 		if t := deps.Tokenizer.NumTokens(edgePromptTmpl); t > promptOverhead {
@@ -139,6 +158,9 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 		// Model window unknown (the wiring did not set it): keep the historic
 		// conservative constant rather than guessing a large window.
 		budget = 4096
+	}
+	if cap := structureBatchTokenCap(); cap > 0 && budget > cap {
+		budget = cap
 	}
 	batches := common.PackBatches(inputs.Chunks, budget, deps.Tokenizer)
 	// _STRUCT_MAX_CHUNKS_PER_BATCH: optional chunk-count cap

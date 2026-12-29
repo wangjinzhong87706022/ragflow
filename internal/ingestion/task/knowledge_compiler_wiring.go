@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -40,6 +41,7 @@ import (
 	"ragflow/internal/service"
 	"ragflow/internal/service/chunkversion"
 	"ragflow/internal/service/datasetversion"
+	"ragflow/internal/tokenizer"
 
 	appcommon "ragflow/internal/common"
 
@@ -1153,8 +1155,32 @@ func newKnowledgeCompilerDepsResolver() kc.DepsResolver {
 			// surrounding pipeline supplies the backing services.
 			ModelContextLen: llmMax,
 			ModelMaxOutput:  llmMaxOutput,
+			Tokenizer:       kcNumTokenizer{},
 		}, nil
 	}
+}
+
+// kcNumTokenizer uses the shared cl100k encoder when its BPE table is
+// available and falls back to the dependency-free estimate otherwise (unit
+// tests may resolve deps without the table present).
+type kcNumTokenizer struct{}
+
+var (
+	kcTokenizerOnce  sync.Once
+	kcTokenizerReady bool
+)
+
+func (kcNumTokenizer) NumTokens(text string) int {
+	if text == "" {
+		return 0
+	}
+	kcTokenizerOnce.Do(func() {
+		kcTokenizerReady = tokenizer.InitCL100KEncoder() == nil
+	})
+	if !kcTokenizerReady {
+		return kc.EstimateTokens(text)
+	}
+	return tokenizer.NumTokensFromString(text)
 }
 
 // kcChatInvoker adapts a factory-created ChatModel to the knowledge compiler.

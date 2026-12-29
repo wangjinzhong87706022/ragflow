@@ -275,7 +275,7 @@ func HypergraphPrompts(parserConfig map[string]any, lang string) (nodePrompt, ed
 	}
 
 	alignmentSection := ""
-	if strings.Contains(globalRules, "reservoir_alignment.yaml") {
+	if alignmentRulesReferenced(globalRules) {
 		alignmentSection = "## Entity Alignment:\n" + alignmentPrompt()
 	}
 
@@ -340,6 +340,15 @@ func HypergraphPrompts(parserConfig map[string]any, lang string) (nodePrompt, ed
 			"Return JSON only, no commentary.")
 	edgePrompt = strings.Join(edgeParts, "\n\n")
 	return nodePrompt, edgePrompt
+}
+
+// alignmentRulesReferenced reports whether the template global rules ask for
+// the embedded reservoir alignment table. Templates may reference the table by
+// filename or by its section heading; both must inject the full alignment
+// prompt so the model sees the same rules the post-processor enforces.
+func alignmentRulesReferenced(globalRules string) bool {
+	return strings.Contains(globalRules, "reservoir_alignment") ||
+		strings.Contains(globalRules, "【对齐与归一化】")
 }
 
 // fillKnownNodes renders the stage-2 edge prompt by substituting the

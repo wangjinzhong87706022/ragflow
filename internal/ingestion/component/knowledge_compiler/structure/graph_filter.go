@@ -699,12 +699,53 @@ func shouldDropResponseStage(item map[string]any, chunkTexts map[string]string, 
 
 func anchorEntityCitations(item map[string]any, chunkTexts map[string]string, nameField string) []string {
 	cited := cleanCitedIDs(item["source_chunk_ids"], chunkTexts)
+	if len(cited) > 0 {
+		needles := entityCitationNeedles(item, nameField)
+		supported := make([]string, 0, len(cited))
+		for _, chunkID := range cited {
+			text := chunkTexts[chunkID]
+			for _, needle := range needles {
+				if mentionInText(needle, text) {
+					supported = append(supported, chunkID)
+					break
+				}
+			}
+		}
+		if len(supported) > 0 {
+			return supported
+		}
+	}
 	for _, chunkID := range inferEntityCitedChunks(item, chunkTexts, nameField) {
 		if !containsString(cited, chunkID) {
 			cited = append(cited, chunkID)
 		}
 	}
 	return cited
+}
+
+func entityCitationNeedles(item map[string]any, nameField string) []string {
+	entityType := strings.ToLower(strings.TrimSpace(stringOf(item["type"])))
+	name := strings.TrimSpace(stringOf(item[nameField]))
+	var needles []string
+	if name != "" {
+		needles = append(needles, name)
+	}
+	for _, alias := range rawAliases(item["aliases"]) {
+		if text := strings.TrimSpace(alias); text != "" {
+			needles = append(needles, text)
+		}
+	}
+	if row := alignmentRowFor(entityType, name); row != nil {
+		if canonical := strings.TrimSpace(row.canonical); canonical != "" {
+			needles = append(needles, canonical)
+		}
+		for _, form := range row.forms {
+			if text := strings.TrimSpace(form); text != "" {
+				needles = append(needles, text)
+			}
+		}
+	}
+	return needles
 }
 
 // prepareGraphItems mirrors _struct_prepare_graph_items: retype duty stations
@@ -1276,7 +1317,7 @@ func filterGraphCandidates(items, relations []map[string]any, parserConfig map[s
 		if len(rawChunkIDList(item["source_chunk_ids"])) == 0 {
 			continue
 		}
-		item["aliases"] = entityAliases(item)
+		item["aliases"] = entityAliases(item, citedText(item, chunkTexts))
 		if len(entityCodes) > 0 {
 			item["type"] = payloadTypeCode(item, entityCodes)
 		}
@@ -1284,7 +1325,7 @@ func filterGraphCandidates(items, relations []map[string]any, parserConfig map[s
 	}
 
 	collapsed, foldedCollapse := collapseAlignedEntities(keptEntities, chunkTexts, nameField)
-	keptEntities, foldedExact := dedupeEntitiesExact(collapsed, nameField)
+	keptEntities, foldedExact := dedupeEntitiesExact(collapsed, nameField, chunkTexts)
 	folded := foldedCollapse + foldedExact
 
 	byName := map[string]string{}
@@ -1386,10 +1427,20 @@ func filterGraphCandidates(items, relations []map[string]any, parserConfig map[s
 			continue
 		}
 		var evidence []string
+		var evidenceCited []string
+		addEvidenceChunk := func(chunkID string) {
+			if chunkID != "" && !containsString(evidenceCited, chunkID) {
+				evidenceCited = append(evidenceCited, chunkID)
+			}
+		}
 		combinedMask := append(append([]string{}, sourceNames...), targetNames...)
 		for _, chunkID := range cited {
 			chunkTextValue := chunkTexts[chunkID]
-			evidence = append(evidence, evidenceSentencesAny(chunkTextValue, sourceNames, targetNames, combinedMask, 3)...)
+			sentences := evidenceSentencesAny(chunkTextValue, sourceNames, targetNames, combinedMask, 3)
+			if len(sentences) > 0 {
+				evidence = append(evidence, sentences...)
+				addEvidenceChunk(chunkID)
+			}
 			if len(evidence) >= 3 {
 				evidence = evidence[:3]
 				break
@@ -1404,6 +1455,7 @@ func filterGraphCandidates(items, relations []map[string]any, parserConfig map[s
 				headingEvidence := headingPartEvidence(chunkTexts[chunkID], sourceNames, targetNames)
 				if headingEvidence != "" {
 					evidence = []string{headingEvidence}
+					addEvidenceChunk(chunkID)
 					break
 				}
 			}
@@ -1413,6 +1465,7 @@ func filterGraphCandidates(items, relations []map[string]any, parserConfig map[s
 				window := passageWindow(chunkTexts[chunkID], sourceNames, targetNames, 800)
 				if window != "" {
 					evidence = []string{window}
+					addEvidenceChunk(chunkID)
 					break
 				}
 			}
@@ -1451,6 +1504,12 @@ func filterGraphCandidates(items, relations []map[string]any, parserConfig map[s
 				coCited := mentionAny(sourceNames, citedJoined) && mentionAny(targetNames, citedJoined)
 				if tied || coCited {
 					evidence = []string{truncateRunes(clause, 480)}
+					for _, cid := range cited {
+						if tied && !containsString(srcIDs, cid) && !containsString(tgtIDs, cid) {
+							continue
+						}
+						addEvidenceChunk(cid)
+					}
 				}
 			}
 		}
@@ -1466,6 +1525,7 @@ func filterGraphCandidates(items, relations []map[string]any, parserConfig map[s
 				}
 				if snippet != "" {
 					evidence = []string{truncateRunes(snippet, 480)}
+					addEvidenceChunk(chunkID)
 					break
 				}
 			}
@@ -1504,6 +1564,9 @@ func filterGraphCandidates(items, relations []map[string]any, parserConfig map[s
 			}
 		}
 		relation["description"] = description
+		if len(evidenceCited) > 0 {
+			cited = evidenceCited
+		}
 		relation["source_chunk_ids"] = cited
 		if len(relationCodes) > 0 {
 			if mappedType != "" {

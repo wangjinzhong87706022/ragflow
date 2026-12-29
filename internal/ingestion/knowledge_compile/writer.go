@@ -98,6 +98,7 @@ type StructureBucket struct {
 	Name           string
 	Type           string
 	Description    string   // folded entity descriptions
+	Aliases        []string // entity surface forms preserved across the merge
 	SourceDocIDs   []string // union of source doc ids
 	SourceChunkIDs []string // union of source chunk ids
 	Vector         []float32
@@ -594,6 +595,9 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 					"type":        typ,
 					"description": desc,
 				}
+				if len(b.Aliases) > 0 {
+					payloadMap["aliases"] = b.Aliases
+				}
 				if len(b.MentionByDoc) > 0 {
 					payloadMap["source_doc_mention_counts"] = b.MentionByDoc
 				}
@@ -752,6 +756,14 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 				aliasIndex[structureBucketIdentityWith(buckets[i], old, "", "")] = i
 			}
 		}
+		if buckets[i].FromEntity == "" && buckets[i].ToEntity == "" {
+			for _, alias := range buckets[i].Aliases {
+				if strings.TrimSpace(alias) == "" {
+					continue
+				}
+				aliasIndex[structureBucketIdentityWith(buckets[i], alias, "", "")] = i
+			}
+		}
 	}
 	if len(newIndex) == 0 && len(scope.AffectedDocs) == 0 {
 		return nil, nil, nil
@@ -802,6 +814,17 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 				}
 				bucket.SourceDocIDs = common.AppendUnique(bucket.SourceDocIDs, firstStringSlice(row["source_doc_ids"]))
 				bucket.SourceChunkIDs = common.AppendUnique(bucket.SourceChunkIDs, firstStringSlice(row["source_chunk_ids"]))
+				if bucket.FromEntity == "" && bucket.ToEntity == "" {
+					rowPayload := structureRowPayload(row)
+					oldName := structureString(row["name_kwd"])
+					if oldName == "" {
+						oldName = structureString(rowPayload["name"])
+					}
+					if oldName != "" && normalizedStructureEntityName(oldName) != normalizedStructureEntityName(bucket.Name) {
+						bucket.Aliases = common.AppendUnique(bucket.Aliases, []string{oldName})
+					}
+					bucket.Aliases = common.AppendUnique(bucket.Aliases, structurePayloadAliases(rowPayload))
+				}
 				mergeStructureCreateTime(bucket, row)
 				mergeMentionCounts(bucket, structureRowPayload(row))
 				if id := structureString(row["id"]); id != "" {
@@ -1044,6 +1067,7 @@ func selectPrimaryExistingRow(rows []map[string]interface{}, tenant, kb string, 
 type structureDocContribution struct {
 	description  string
 	chunkIDs     []string
+	aliases      []string
 	mentionCount int
 	confidence   string
 	entityType   string
@@ -1062,6 +1086,7 @@ func aggregateStructureDocRows(rows []map[string]interface{}, isRelation bool) (
 		out.confidence = strongerStructureConfidence(out.confidence, confidence)
 		if !isRelation {
 			out.entityType = preferredStructureEntityType(out.entityType, structureRowEntityType(row))
+			out.aliases = common.AppendUnique(out.aliases, structurePayloadAliases(structureRowPayload(row)))
 		}
 	}
 	if len(rows) == 0 {
@@ -1096,6 +1121,7 @@ func recomputeStructureRow(primary map[string]interface{}, newBucket *StructureB
 	existingSources := firstStringSlice(primary["source_doc_ids"])
 	existingChunks := firstStringSlice(primary["source_chunk_ids"])
 	existingPayload := structureRowPayload(primary)
+	existingAliases := structurePayloadAliases(existingPayload)
 	existingMentionByDoc := mentionCountsFromPayload(existingPayload)
 	existingMentionCount := structureRowMentionCount(primary)
 	existingConfidence := structureRowConfidence(primary)
@@ -1202,6 +1228,25 @@ func recomputeStructureRow(primary map[string]interface{}, newBucket *StructureB
 		chunks = common.AppendUnique(chunks, newBucket.SourceChunkIDs)
 	}
 	result.SourceChunkIDs = chunks
+
+	if !isRelation {
+		aliases := common.AppendUnique([]string{}, existingAliases)
+		for _, pc := range present {
+			aliases = common.AppendUnique(aliases, pc.c.aliases)
+		}
+		if newBucket != nil {
+			aliases = common.AppendUnique(aliases, newBucket.Aliases)
+		}
+		nameNorm := normalizedStructureEntityName(result.Name)
+		filtered := make([]string, 0, len(aliases))
+		for _, alias := range aliases {
+			if normalizedStructureEntityName(alias) == nameNorm {
+				continue
+			}
+			filtered = append(filtered, alias)
+		}
+		result.Aliases = filtered
+	}
 
 	mentions := map[string]int{}
 	if len(missingSet) > 0 {
@@ -1321,6 +1366,7 @@ func structureBucketFromRow(row map[string]interface{}) StructureBucket {
 		Confidence:   structureRowConfidence(row),
 		MentionCount: structureRowMentionCount(row),
 		MentionByDoc: mentionCountsFromPayload(payload),
+		Aliases:      structurePayloadAliases(payload),
 	}
 	if strings.EqualFold(structureRowType(row), "relation") {
 		from := structureString(row["from_entity_kwd"])
@@ -2064,6 +2110,27 @@ func metaFloat(m map[string]any, key string) (float64, bool) {
 
 // firstStringSlice extracts a []string from an engine row value, tolerating both
 // []string and []any forms; it returns nil when the value is not a string slice.
+func structurePayloadAliases(payload map[string]any) []string {
+	if payload == nil {
+		return nil
+	}
+	raw := firstStringSlice(payload["aliases"])
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	seen := map[string]bool{}
+	for _, alias := range raw {
+		alias = strings.TrimSpace(alias)
+		if alias == "" || seen[alias] {
+			continue
+		}
+		seen[alias] = true
+		out = append(out, alias)
+	}
+	return out
+}
+
 func firstStringSlice(v any) []string {
 	switch s := v.(type) {
 	case []string:

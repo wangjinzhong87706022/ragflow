@@ -104,16 +104,16 @@ func normMention(value string) string {
 }
 
 var ontologyEntityTypes = map[string]bool{
-	"event":             true,
-	"response_stage":    true,
+	"event":              true,
+	"response_stage":     true,
 	"engineering_object": true,
-	"measure":           true,
-	"organization":      true,
-	"person":            true,
-	"resource":          true,
-	"constraint":        true,
-	"hazard":            true,
-	"dispatch":          true,
+	"measure":            true,
+	"organization":       true,
+	"person":             true,
+	"resource":           true,
+	"constraint":         true,
+	"hazard":             true,
+	"dispatch":           true,
 }
 
 var stageColors = []string{"蓝色", "黄色", "橙色", "红色"}
@@ -269,7 +269,11 @@ func resolveAlignmentCanonical(entityType, name, description string) string {
 	return strings.TrimSpace(suggested)
 }
 
-func canonicalizeEntityPayload(payload map[string]any) (map[string]any, map[string]string) {
+// canonicalizeEntityPayload rewrites an entity to its alignment canonical name.
+// cited is the text of the entity's cited chunks; when non-empty the canonical
+// name (and any alignment-row form) must appear in that text, otherwise the
+// surface form is kept so the row stays grounded.
+func canonicalizeEntityPayload(payload map[string]any, cited string) (map[string]any, map[string]string) {
 	aliasesOut := map[string]string{}
 	if payload == nil {
 		return payload, aliasesOut
@@ -284,7 +288,7 @@ func canonicalizeEntityPayload(payload map[string]any) (map[string]any, map[stri
 	if canonical == "" {
 		canonical = name
 	}
-	if canonical != name {
+	if canonical != name && (cited == "" || mentionInText(canonical, cited)) {
 		appendAliasPayload(payload, name)
 		aliasesOut[name] = canonical
 		payload["name"] = canonical
@@ -294,6 +298,9 @@ func canonicalizeEntityPayload(payload map[string]any) (map[string]any, map[stri
 		for _, form := range row.forms {
 			form = strings.TrimSpace(form)
 			if form == "" || normMention(form) == normMention(name) {
+				continue
+			}
+			if cited != "" && !mentionInText(form, cited) {
 				continue
 			}
 			appendAliasPayload(payload, form)
@@ -437,7 +444,10 @@ func rawAliases(v any) []string {
 	return nil
 }
 
-func entityAliases(item map[string]any) []string {
+// entityAliases filters the entity's alias list. Short aliases (under four
+// runes) are kept when they appear in the cited text or are a known alignment
+// row form; otherwise they are dropped as too ambiguous.
+func entityAliases(item map[string]any, cited string) []string {
 	raw := rawAliases(item["aliases"])
 	if len(raw) == 0 {
 		return []string{}
@@ -460,7 +470,9 @@ func entityAliases(item map[string]any) []string {
 			continue
 		}
 		if utf8.RuneCountInString(textNorm) < 4 && alignmentRowFor(entityType, text) == nil {
-			continue
+			if cited == "" || !mentionInText(text, cited) {
+				continue
+			}
 		}
 		seen[text] = true
 		aliases = append(aliases, text)
@@ -700,7 +712,7 @@ func collapseAlignedEntities(entities []map[string]any, chunkTexts map[string]st
 					single["name"] = v
 				}
 			}
-			canonicalizeEntityPayload(single)
+			canonicalizeEntityPayload(single, citedText(single, chunkTexts))
 			if nameField != "name" {
 				single[nameField] = single["name"]
 			}
@@ -713,6 +725,7 @@ func collapseAlignedEntities(entities []map[string]any, chunkTexts map[string]st
 			idLists = append(idLists, item["source_chunk_ids"])
 		}
 		base["source_chunk_ids"] = unionChunkIDs(idLists...)
+		cited := citedText(base, chunkTexts)
 		var names []string
 		for _, item := range group {
 			if n := strings.TrimSpace(stringOf(item[nameField])); n != "" {
@@ -733,16 +746,7 @@ func collapseAlignedEntities(entities []map[string]any, chunkTexts map[string]st
 				}
 			}
 		}
-		if preferred == "" {
-			bestLen := -1
-			for _, name := range names {
-				l := utf8.RuneCountInString(name)
-				if l > bestLen {
-					preferred = name
-					bestLen = l
-				}
-			}
-		}
+		preferred = groundedPreferredName(preferred, names, cited)
 		base[nameField] = preferred
 		if nameField != "name" {
 			base["name"] = preferred
@@ -767,7 +771,7 @@ func collapseAlignedEntities(entities []map[string]any, chunkTexts map[string]st
 				appendAliasPayload(base, aliasText)
 			}
 		}
-		canonicalizeEntityPayload(base)
+		canonicalizeEntityPayload(base, cited)
 		if nameField != "name" {
 			base[nameField] = base["name"]
 		}
@@ -777,10 +781,48 @@ func collapseAlignedEntities(entities []map[string]any, chunkTexts map[string]st
 	return collapsed, folded
 }
 
+// groundedPreferredName returns preferred when it is grounded in cited text
+// (or when no citation text is available). Otherwise it picks the longest
+// grounded surface name from names, keeping the canonical rename only when the
+// source text actually supports it.
+func groundedPreferredName(preferred string, names []string, cited string) string {
+	if preferred != "" && (cited == "" || mentionInText(preferred, cited)) {
+		return preferred
+	}
+	best := ""
+	bestLen := -1
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if cited != "" && !mentionInText(name, cited) {
+			continue
+		}
+		l := utf8.RuneCountInString(normMention(name))
+		if l > bestLen {
+			best = name
+			bestLen = l
+		}
+	}
+	if best != "" {
+		return best
+	}
+	if preferred != "" {
+		return preferred
+	}
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
 // dedupeEntitiesExact mirrors _struct_dedupe_entities_exact. The second return
 // value counts duplicate mentions folded into an existing bucket (untyped or
 // unnamed drops are not counted).
-func dedupeEntitiesExact(entities []map[string]any, nameField string) ([]map[string]any, int) {
+func dedupeEntitiesExact(entities []map[string]any, nameField string, chunkTexts map[string]string) ([]map[string]any, int) {
 	type bucketKey struct {
 		entityType string
 		bucketID   string
@@ -794,12 +836,13 @@ func dedupeEntitiesExact(entities []map[string]any, nameField string) ([]map[str
 		}
 		item := clonePayload(raw)
 		entityType := strings.ToLower(strings.TrimSpace(stringOf(item["type"])))
+		itemCited := citedText(item, chunkTexts)
 		if nameField == "name" {
-			canonicalizeEntityPayload(item)
+			canonicalizeEntityPayload(item, itemCited)
 		} else {
 			name := strings.TrimSpace(stringOf(item[nameField]))
 			canonical := resolveAlignmentCanonical(entityType, name, stringOf(item["description"]))
-			if canonical != "" && canonical != name {
+			if canonical != "" && canonical != name && (itemCited == "" || mentionInText(canonical, itemCited)) {
 				appendAliasPayload(item, name)
 				item[nameField] = canonical
 				item["name"] = canonical
@@ -830,10 +873,9 @@ func dedupeEntitiesExact(entities []map[string]any, nameField string) ([]map[str
 		}
 		payloads := []map[string]any{host, item}
 		preferred := alignedCanonical(payloads)
-		if preferred == "" {
-			preferred = strings.TrimSpace(stringOf(host[nameField]))
-		}
 		hostName := strings.TrimSpace(stringOf(host[nameField]))
+		hostCited := citedText(host, chunkTexts)
+		preferred = groundedPreferredName(preferred, []string{hostName, name}, hostCited)
 		if preferred != "" && preferred != hostName {
 			appendAliasPayload(host, hostName)
 			host[nameField] = preferred
@@ -847,7 +889,7 @@ func dedupeEntitiesExact(entities []map[string]any, nameField string) ([]map[str
 	for _, key := range order {
 		host := buckets[key]
 		if nameField == "name" {
-			canonicalizeEntityPayload(host)
+			canonicalizeEntityPayload(host, citedText(host, chunkTexts))
 		}
 		result = append(result, host)
 	}

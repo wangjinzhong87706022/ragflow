@@ -18,21 +18,21 @@ type headingLinkKey struct {
 // FLOOD_HEADING_LINKS mirrors the business predicate table used when an
 // otherwise isolated flood-dispatch entity is attached to its heading entity.
 var floodHeadingLinks = map[headingLinkKey][2]any{
-	{"constraint", "response_stage"}:         {"triggers", false},
-	{"constraint", "measure"}:                {"constrains", false},
-	{"measure", "response_stage"}:            {"applies_to", true},
-	{"response_stage", "measure"}:            {"applies_to", false},
-	{"event", "response_stage"}:              {"triggers", false},
-	{"response_stage", "event"}:              {"applies_to", false},
-	{"organization", "response_stage"}:       {"responsible_for", false},
-	{"organization", "measure"}:              {"responsible_for", false},
-	{"organization", "dispatch"}:             {"responsible_for", false},
-	{"engineering_object", "measure"}:        {"acts_on", true},
-	{"resource", "measure"}:                  {"requires", true},
-	{"hazard", "engineering_object"}:         {"threatens", false},
-	{"hazard", "response_stage"}:             {"triggers", false},
-	{"dispatch", "measure"}:                  {"governs", false},
-	{"dispatch", "constraint"}:               {"governs", false},
+	{"constraint", "response_stage"}:   {"triggers", false},
+	{"constraint", "measure"}:          {"constrains", false},
+	{"measure", "response_stage"}:      {"applies_to", true},
+	{"response_stage", "measure"}:      {"applies_to", false},
+	{"event", "response_stage"}:        {"triggers", false},
+	{"response_stage", "event"}:        {"applies_to", false},
+	{"organization", "response_stage"}: {"responsible_for", false},
+	{"organization", "measure"}:        {"responsible_for", false},
+	{"organization", "dispatch"}:       {"responsible_for", false},
+	{"engineering_object", "measure"}:  {"acts_on", true},
+	{"resource", "measure"}:            {"requires", true},
+	{"hazard", "engineering_object"}:   {"threatens", false},
+	{"hazard", "response_stage"}:       {"triggers", false},
+	{"dispatch", "measure"}:            {"governs", false},
+	{"dispatch", "constraint"}:         {"governs", false},
 }
 
 // floodIsolateLinks mirrors the host types and predicates allowed for the
@@ -70,18 +70,18 @@ var floodIsolateLinks = map[string][][3]any{
 }
 
 var isolateHost = map[string][2]string{
-	"indicator":          {"reservoir", "part_of"},
+	"indicator":           {"reservoir", "part_of"},
 	"hydraulic_structure": {"reservoir", "part_of"},
 	"monitoring_facility": {"reservoir", "monitors"},
-	"org":                {"reservoir", "manages"},
-	"regulation":         {"reservoir", "regulates"},
-	"response_level":     {"regulation", "part_of"},
-	"dispatch":           {"reservoir", "schedules"},
-	"flood_season":       {"indicator", "constrains"},
-	"hazard":             {"reservoir", "threatens"},
-	"person":             {"organization", "member_of"},
-	"project":            {"reservoir", "reinforces"},
-	"location":           {"reservoir", "located_in"},
+	"org":                 {"reservoir", "manages"},
+	"regulation":          {"reservoir", "regulates"},
+	"response_level":      {"regulation", "part_of"},
+	"dispatch":            {"reservoir", "schedules"},
+	"flood_season":        {"indicator", "constrains"},
+	"hazard":              {"reservoir", "threatens"},
+	"person":              {"organization", "member_of"},
+	"project":             {"reservoir", "reinforces"},
+	"location":            {"reservoir", "located_in"},
 }
 
 var clauseHeadingTails = map[string]bool{
@@ -349,6 +349,12 @@ func headingLink(orphanType, headingType string) (string, bool) {
 	if _, isolated := floodIsolateLinks[orphanType]; isolated {
 		return "", false
 	}
+	if orphanType == "person" {
+		if headingType == "organization" {
+			return "member_of", false
+		}
+		return "", false
+	}
 	host, relType := "", "part_of"
 	if entry, ok := isolateHost[orphanType]; ok {
 		host, relType = entry[0], entry[1]
@@ -369,9 +375,9 @@ func headingLink(orphanType, headingType string) (string, bool) {
 func relTypeForHeadingOrphan(orphanType, headingType string, allow func(string) string) (string, bool) {
 	relType, headingIsSource := headingLink(orphanType, headingType)
 	if relType == "" {
-		relType = "associated_with"
-		headingIsSource = false
-	} else if relType == "part_of" && !hasFloodHeadingLink(orphanType, headingType) {
+		return "", false
+	}
+	if relType == "part_of" && !hasFloodHeadingLink(orphanType, headingType) {
 		relType = allow("associated_with")
 		if relType == "" {
 			relType = allow("applies_to")
@@ -486,30 +492,23 @@ func tryHeadingOrphanEdge(norm, name string, entity map[string]any, catalog []he
 			window = heading + "\n" + name
 		}
 		if window == "" {
-			window = name + "（" + headingOr(heading, host.name) + "）"
+			continue
 		}
 		source, target := name, host.name
 		if headingIsSource {
 			source, target = host.name, name
 		}
 		return map[string]any{
-			"source":             source,
-			"target":             target,
-			"type":               relType,
-			"description":        strings.TrimSpace(truncateRunes(window, 200)),
-			"source_chunk_ids":   []string{chunkID},
-			"confidence":         "grounded",
+			"source":              source,
+			"target":              target,
+			"type":                relType,
+			"description":         strings.TrimSpace(truncateRunes(window, 200)),
+			"source_chunk_ids":    []string{chunkID},
+			"confidence":          "grounded",
 			"heading_composition": true,
 		}
 	}
 	return nil
-}
-
-func headingOr(heading, hostName string) string {
-	if heading != "" {
-		return heading
-	}
-	return hostName
 }
 
 // repairHeadingOrphanRelations gives each still-isolated entity one relation
