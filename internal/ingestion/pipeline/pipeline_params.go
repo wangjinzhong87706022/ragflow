@@ -177,6 +177,7 @@ func cleanComponentParams(schemas []ComponentParamsSchema, rawConfig map[string]
 		}
 		if common.IsParserComponent(s.CpnID, s.ComponentName) {
 			keys["enable_vision_enhancement"] = struct{}{}
+			keys["table_vision_enhance"] = struct{}{}
 			keys["vlm"] = struct{}{}
 		}
 		if IsChunkerComponent(s.CpnID) {

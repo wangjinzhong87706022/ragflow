@@ -753,9 +753,6 @@ export default {
       imageContextWindow: '图像上下文窗口',
       imageContextWindowTip:
         '抓取图像上下方的 N 个 token，为该 Chunk 提供更丰富的背景上下文。',
-      tableVisionEnhance: '使用视觉模型增强表格识别',
-      tableVisionEnhanceTip:
-        '将表格图片交由视觉模型转录为 Markdown 表格，并替换 OCR/TSR 输出。可显著提升密集或低质量扫描表格的识别准确率；每个表格会消耗视觉模型 token。',
       autoMetadata: '自动元数据',
       mineruOptions: 'MinerU 选项',
       mineruParseMethod: '解析方法',
@@ -2655,6 +2652,9 @@ NER：使用 spaCy NER 和基于规则的关键词提取来抽取 Entities 和 R
       enableVisionEnhancement: '启用视觉增强',
       enableVisionEnhancementTip:
         '使用视觉模型解析图片和表格区块，关闭时按普通文本处理。',
+      tableVisionEnhance: '使用视觉模型增强表格识别',
+      tableVisionEnhanceTip:
+        '将表格图片交由视觉模型转录为 Markdown 表格，并替换 OCR/TSR 输出。可显著提升密集或低质量扫描表格的识别准确率；每个表格会消耗视觉模型 token。',
       descriptionLanguage: '描述语言',
       descriptionLanguageTip:
         '视觉模型生成图片和表格描述时使用的语言。留空则跟随知识库语言；分词和检索仍使用知识库语言。',

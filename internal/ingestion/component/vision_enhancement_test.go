@@ -1407,3 +1407,95 @@ func TestDOCXVisionUsesCellContextWithinWindow(t *testing.T) {
 		}
 	}
 }
+
+// TestVisionEnhancement_TableTranscriptionReplacesOCRText pins the table
+// transcription mode. With table_vision_enhance on, a table is sent to the
+// vision model with the table prompt (not the figure prompt) and the answer
+// REPLACES the OCR/TSR text and the table structure, instead of being
+// appended as a separate note item.
+func TestVisionEnhancement_TableTranscriptionReplacesOCRText(t *testing.T) {
+	origTablePrompt := tableVisionPromptBuilder
+	t.Cleanup(func() { tableVisionPromptBuilder = origTablePrompt })
+	tableVisionPromptBuilder = func(language string) (string, error) {
+		return "transcribe the table in " + language, nil
+	}
+
+	invoker := &visionEnhanceCaptureInvoker{}
+	swapVisionGlobals(t, fakeResolver, invoker.invoke, func(language string) (string, error) {
+		return "describe the figure in " + language, nil
+	})
+
+	dispatched := parser.ParseResult{
+		JSON: parser.MapsToItems([]map[string]any{{
+			"text":         "Existing table",
+			"image":        visionTestPNGBase64(t),
+			"doc_type_kwd": "table",
+			"table":        &entity.TableData{},
+		}}),
+	}
+
+	res, handled, err := maybeDispatchVisionEnhancement(
+		t.Context(), dao.DB, utility.FileTypePDF, dispatched,
+		map[string]any{"tenant_id": "t1"},
+		visionSettings{tableVisionEnhance: true}, progress.Window{})
+	if err != nil {
+		t.Fatalf("maybeDispatchVisionEnhancement: %v", err)
+	}
+	if !handled {
+		t.Fatal("handled = false, want VLM enhancement")
+	}
+	if len(res.JSON) != 1 {
+		t.Fatalf("JSON len = %d, want 1 (the transcription replaces the table note item)", len(res.JSON))
+	}
+	item := res.JSON[0].ToMap()
+	if got, _ := item["text"].(string); got != "a diagram of a pipeline" {
+		t.Errorf("table text = %q, want the VLM transcription", got)
+	}
+	if _, ok := item["table"]; ok {
+		t.Error("table structure survived, want it replaced by the transcription")
+	}
+	if len(invoker.captured) != 1 {
+		t.Fatalf("VLM calls = %d, want 1", len(invoker.captured))
+	}
+	prompt := invoker.captured[0].Content.([]interface{})[0].(map[string]any)["text"].(string)
+	if !strings.Contains(prompt, "transcribe the table") {
+		t.Errorf("prompt = %q, want the table transcription prompt", prompt)
+	}
+}
+
+// TestVisionEnhancement_TableTranscriptionOffKeepsNoteItem pins the default:
+// without table_vision_enhance, a table keeps the upstream behavior - the
+// table item is kept and the description is appended as a separate note item.
+func TestVisionEnhancement_TableTranscriptionOffKeepsNoteItem(t *testing.T) {
+	invoker := &visionEnhanceCaptureInvoker{}
+	swapVisionGlobals(t, fakeResolver, invoker.invoke, fakePrompt)
+
+	dispatched := parser.ParseResult{
+		JSON: parser.MapsToItems([]map[string]any{{
+			"text":         "Existing table",
+			"image":        visionTestPNGBase64(t),
+			"doc_type_kwd": "table",
+			"table":        &entity.TableData{},
+		}}),
+	}
+
+	res, handled, err := maybeDispatchVisionEnhancement(
+		t.Context(), dao.DB, utility.FileTypePDF, dispatched,
+		map[string]any{"tenant_id": "t1"},
+		visionSettings{}, progress.Window{})
+	if err != nil {
+		t.Fatalf("maybeDispatchVisionEnhancement: %v", err)
+	}
+	if !handled {
+		t.Fatal("handled = false, want VLM enhancement")
+	}
+	if len(res.JSON) != 2 {
+		t.Fatalf("JSON len = %d, want 2 (table item plus note item)", len(res.JSON))
+	}
+	if got, _ := res.JSON[0].ToMap()["text"].(string); got != "Existing table" {
+		t.Errorf("table text = %q, want unchanged", got)
+	}
+	if got, _ := res.JSON[1].ToMap()["text"].(string); got != "a diagram of a pipeline" {
+		t.Errorf("note text = %q, want the VLM description", got)
+	}
+}

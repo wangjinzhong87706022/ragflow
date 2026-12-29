@@ -821,9 +821,6 @@ Example: A 1 KB message with 1024-dim embedding uses ~9 KB. The 5 MB default lim
       imageContextWindow: 'Image context window',
       imageContextWindowTip:
         'Captures N tokens of text above and below an image to provide richer background context.',
-      tableVisionEnhance: 'Enhance tables with vision model',
-      tableVisionEnhanceTip:
-        'Transcribe table images with the vision model and replace OCR/TSR output with a Markdown table. Improves accuracy for dense or low-quality scanned tables; consumes vision model tokens for each table.',
       autoMetadata: 'Auto metadata',
       mineruOptions: 'MinerU options',
       mineruParseMethod: 'Parse method',
@@ -3081,6 +3078,9 @@ Best for: Documents with flowing, contextually connected content — such as boo
       enableVisionEnhancement: 'Enable vision enhancement',
       enableVisionEnhancementTip:
         'Use a vision model to parse image and table blocks; when off, they are treated as plain text.',
+      tableVisionEnhance: 'Enhance tables with vision model',
+      tableVisionEnhanceTip:
+        'Transcribe table images with the vision model and replace OCR/TSR output with a Markdown table. Improves accuracy for dense or low-quality scanned tables; consumes vision model tokens for each table.',
       descriptionLanguage: 'Description language',
       descriptionLanguageTip:
         'Language used for model-generated image and table descriptions. Leave it empty to follow the knowledge base language; tokenization and retrieval still use the knowledge base language.',

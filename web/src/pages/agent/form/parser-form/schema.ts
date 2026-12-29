@@ -83,6 +83,10 @@ export const FormSchema = z
       })
       .optional(),
     enable_vision_enhancement: z.boolean().optional(),
+    // Table transcription mode: tables are sent to the vision model with the
+    // table prompt and the answer replaces the OCR/TSR text instead of being
+    // appended as a separate note item.
+    table_vision_enhance: z.boolean().optional(),
     ...additionalParserGlobalOptions.shape,
   })
   .superRefine((values, ctx) => {

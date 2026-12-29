@@ -93,6 +93,9 @@ export const initialParserValues = {
   // base language, which also drives tokenization.
   vlm: { llm_id: '', system_prompt: '', lang: '' },
   enable_vision_enhancement: false,
+  // Table transcription mode, off by default: tables keep the OCR/TSR output
+  // until a user opts into replacing it with a vision-model transcription.
+  table_vision_enhance: false,
   setups: [
     {
       fileFormat: FileType.PDF,

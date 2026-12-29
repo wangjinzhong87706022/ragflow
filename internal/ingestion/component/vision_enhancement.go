@@ -52,6 +52,7 @@ import (
 
 var (
 	figureVisionPromptBuilder func(language string) (string, error) = buildFigureVisionPrompt
+	tableVisionPromptBuilder  func(language string) (string, error) = buildTableVisionPrompt
 	visionChatInvoker                                               = defaultVisionChatInvoker
 	visionImageCropperFactory                                       = newVisionImageCropper
 )
@@ -222,27 +223,32 @@ func maybeDispatchVisionEnhancement(
 	// Collect visual resources. Items whose text already
 	// carries a backend-provided description (MinerU vlm_description) are
 	// skipped to avoid a duplicate second description and an extra VLM call.
+	// tableItems records which collected items are tables, so the table
+	// transcription mode can address them specifically.
 	var items []int
+	tableItems := map[int]bool{}
 	for i, rawItem := range dispatched.JSON {
 		m := rawItem.ToMap()
 		if isBackendDescribed(m) {
 			continue
 		}
-		if img, _ := m["image"].(string); img != "" {
-			items = append(items, i)
-			continue
-		}
-		if entity.MediaRefFromAny(m["media_ref"]) != nil {
-			items = append(items, i)
-			continue
-		}
 		kd, _ := m["doc_type_kwd"].(string)
-		if kd == "image" || kd == "table" {
+		eligible := false
+		if img, _ := m["image"].(string); img != "" {
+			eligible = true
+		} else if entity.MediaRefFromAny(m["media_ref"]) != nil {
+			eligible = true
+		} else if kd == "image" || kd == "table" {
 			// A page-only position carries no crop region, so it must not
 			// reach the cropper.
-			if parser.HasPDFCropRegion(m) {
-				items = append(items, i)
-			}
+			eligible = parser.HasPDFCropRegion(m)
+		}
+		if !eligible {
+			continue
+		}
+		items = append(items, i)
+		if kd == "table" {
+			tableItems[i] = true
 		}
 	}
 	if len(items) == 0 {
@@ -306,6 +312,22 @@ func maybeDispatchVisionEnhancement(
 		return stripBackendDescribedResult(dispatched), false, nil
 	}
 
+	// Optional table transcription mode (parser param table_vision_enhance):
+	// tables are sent to the vision model with the table-specific Markdown
+	// prompt and the answer REPLACES the OCR/TSR text. Figures keep the figure
+	// prompt and the append behavior. A missing table prompt is not fatal -
+	// tables then fall back to the figure prompt, so the enhancement still
+	// runs.
+	var tablePrompt string
+	if vision.tableVisionEnhance {
+		if tp, terr := tableVisionPromptBuilder(language); terr == nil {
+			tablePrompt = tp
+		} else {
+			common.Warn("vision enhancement: table prompt unavailable, tables keep the figure prompt",
+				zap.String("family", family), zap.Error(terr))
+		}
+	}
+
 	// Prepare PDF sources outside image admission so slow storage reads do not
 	// block unrelated image materialization. The separate VLM semaphore bounds
 	// how many encoded payloads remain live while model requests run.
@@ -347,6 +369,9 @@ func maybeDispatchVisionEnhancement(
 		}
 		var resource *visionImage
 		itemPrompt := prompt
+		if tablePrompt != "" && tableItems[itemIdx] {
+			itemPrompt = tablePrompt
+		}
 		func() {
 			// Clone before materializing: RawItem.ToMap returns the shared
 			// map, and filling in image bytes must not mutate the parse result.
@@ -525,7 +550,19 @@ func maybeDispatchVisionEnhancement(
 		// mutating so the source item is never modified in place.
 		m = maps.Clone(m)
 		if table, ok := m["table"].(*entity.TableData); ok && table != nil && m["doc_type_kwd"] == "table" {
-			enhanced = append(enhanced, clean, parser.NewTableNoteItem(m, desc))
+			if vision.tableVisionEnhance {
+				// Transcription mode: the vision model's Markdown replaces
+				// the OCR/TSR table structure and its text, so the chunk
+				// carries the transcription instead of the low-quality table
+				// extracted from the scan. Dropping the table field leaves an
+				// item the chunker passes through as a single chunk, which
+				// is what the transcription needs.
+				delete(m, "table")
+				m["text"] = desc
+				enhanced = append(enhanced, parser.DocItemFromMap(m))
+			} else {
+				enhanced = append(enhanced, clean, parser.NewTableNoteItem(m, desc))
+			}
 		} else {
 			appendItemText(m, desc)
 			enhanced = append(enhanced, parser.DocItemFromMap(m))
@@ -548,6 +585,19 @@ func appendItemText(item map[string]any, text string) {
 
 func buildFigureVisionPrompt(language string) (string, error) {
 	template, err := (prompts.EmbeddedPromptLoader{}).Load("vision_llm_figure_describe_prompt")
+	if err != nil {
+		return "", err
+	}
+	return renderFigureVisionLanguage(template, language), nil
+}
+
+// buildTableVisionPrompt loads the table transcription template. It asks the
+// vision model to transcribe a scanned table into a single Markdown table
+// instead of describing it, which is what the table enhancement mode needs:
+// the OCR/TSR output of a scanned table is usually unusable, while the
+// transcription is what should end up in the chunk.
+func buildTableVisionPrompt(language string) (string, error) {
+	template, err := (prompts.EmbeddedPromptLoader{}).Load("vision_llm_table_describe_prompt")
 	if err != nil {
 		return "", err
 	}

@@ -130,6 +130,10 @@ type visionSettings struct {
 	modelID              string
 	systemPrompt         string
 	language             string
+	// tableVisionEnhance switches tables to the table transcription prompt
+	// and lets the VLM output replace the OCR/TSR text instead of being
+	// appended as a separate note item.
+	tableVisionEnhance bool
 }
 
 // NewParserComponent constructs a Parser from a DSL param map.
@@ -167,6 +171,13 @@ func NewParserComponent(params map[string]any) (runtime.Component, error) {
 		}
 	}
 	var vision visionSettings
+	if raw, exists := params["table_vision_enhance"]; exists {
+		var ok bool
+		vision.tableVisionEnhance, ok = raw.(bool)
+		if !ok {
+			return nil, errors.New("parser: table_vision_enhance must be a boolean")
+		}
+	}
 	if size, ok := schema.NumericFromAny(params[schema.DOCXImageContextSize]); ok {
 		vision.docxImageContextSize = int(size)
 	}
@@ -195,7 +206,7 @@ func NewParserComponent(params map[string]any) (runtime.Component, error) {
 		}
 	}
 	for k, raw := range params {
-		if k == "outputs" || k == "allowed_output_format" || k == "enable_vision_enhancement" || k == "vlm" {
+		if k == "outputs" || k == "allowed_output_format" || k == "enable_vision_enhancement" || k == "table_vision_enhance" || k == "vlm" {
 			continue
 		}
 		ftCfg, ok := raw.(map[string]any)

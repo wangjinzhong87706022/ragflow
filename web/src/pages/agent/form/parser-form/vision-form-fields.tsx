@@ -126,6 +126,20 @@ export function VisionEnhancementFormFields() {
           <Textarea placeholder={t('flow.systemPromptPlaceholder')} />
         </RAGFlowFormItem>
       )}
+      {enabled && (
+        <RAGFlowFormItem
+          name="table_vision_enhance"
+          label={t('flow.tableVisionEnhance')}
+          tooltip={t('flow.tableVisionEnhanceTip')}
+          horizontal={true}
+          labelClassName="w-full"
+          valueClassName="w-8"
+        >
+          {(field) => (
+            <Switch checked={!!field.value} onCheckedChange={field.onChange} />
+          )}
+        </RAGFlowFormItem>
+      )}
     </>
   );
 }

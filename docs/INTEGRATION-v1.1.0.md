@@ -69,22 +69,36 @@ Python 时代遗留。Go 栈对应的活开关是 `KC_COMPILE_CONCURRENCY`。修
 
 以下为 Track A / Track C 在 v1.1.0 上**无法直接生效**的部分，需按新架构重新实现。
 
-### R1 扫描件表格 VLM 增强（`table_vision_enhance`）— 优先级高
+### R1 扫描件表格 VLM 增强（`table_vision_enhance`）— 已完成
 
-> **状态：prompt 已就位，Go 实现待做。**
-> `internal/rag/prompts/vision_llm_table_describe_prompt.md` 已在合并中就位
-> （Go 的 `//go:embed` 白名单需补上该文件名）。
-> 已确认 v1.1.0 的 `vision_enhancement.go` 在 527 行已有表格分支，但语义是
-> **追加一个表格注记项**（`parser.NewTableNoteItem`），而 Track A 的语义是
-> **用 VLM 转写的 Markdown 替换 OCR/TSR 文本**。重做要点即在此差异。
+> **状态：Go 与前端均已实现（commit 见 §6）。**
+>
+> - `internal/rag/prompts/vision_llm_table_describe_prompt.md`：表格转写 prompt，
+>   已加入 `internal/rag/prompts/templates.go` 的 `//go:embed` 白名单。
+> - `internal/ingestion/component/vision_enhancement.go`：新增
+>   `tableVisionPromptBuilder`；表格项改用表格 prompt；开启转写模式时删除
+>   `table` 结构、以转写文本替换 OCR/TSR 文本（`TableChunker` 对无 `TableData`
+>   的项原样透传为单 chunk）。
+> - `internal/ingestion/component/parser.go`：解析组件顶层参数
+>   `table_vision_enhance`（布尔）。
+> - `internal/ingestion/pipeline/pipeline_params.go`：参数白名单放行。
+> - 15 个流水线模板各补 `"table_vision_enhance": false` 默认值。
+> - 前端：`web/src/pages/agent/form/parser-form/schema.ts` 增加字段、
+>   `vision-form-fields.tsx` 增加开关（仅在视觉增强开启时显示）、
+>   `agent/constant/pipeline.tsx` 默认值、`locales/{en,zh}.ts` 文案。
+> - 单测：`vision_enhancement_test.go` 增加
+>   `TestVisionEnhancement_TableTranscriptionReplacesOCRText` 与
+>   `TestVisionEnhancement_TableTranscriptionOffKeepsNoteItem`。
+>
+> **与上游 v1.1.0 的语义差异**：上游只有图片级 `enable_vision_enhancement`，
+> 且表格走「保留 TSR 结构 + 追加一条描述注记」；本实现新增表格转写模式，
+> 用视觉模型的 Markdown 转写**替换**低质量的 TSR/OCR 输出。
 
 - 原实现：`606f2d770`。Python `deepdoc/parser/figure_parser.py` 把表格图片交视觉模型转写为 Markdown 并**替换** TSR/OCR 文本；Go 侧 `internal/ingestion/component/vision_enhancement.go` 内置 `table_vision_enhance`（读 `inputs`/`setups`，失败回退原 TSR）；prompt 文件 `vision_llm_table_describe_prompt.md`；前端解析配置开关。
-- v1.1.0 现状：`vision_enhancement.go` 已被上游大改（+550/-269），**只有图片级 `enable_vision_enhancement`，无表格模式**；prompt 目录改为 `internal/rag/prompts/`（仅 `vision_llm_describe_prompt.md`、`vision_llm_figure_describe_prompt.md`）。
-- 重做落点：
-  - `internal/ingestion/component/vision_enhancement.go`：新增表格分支（`isTable` → table prompt → **替换**而非追加语义）
-  - 新增 `internal/rag/prompts/vision_llm_table_describe_prompt.md`
-  - 前端开关位置为 `web/src/pages/dataset/setting/`（旧的 `setting/python/` 已随 Python 栈删除）
-  - 开关沿用上游 `enable_vision_enhancement` 的字段传递模式（`web/src/pages/agent/form/parser-form/schema.ts`）
+- v1.1.0 现状：`vision_enhancement.go` 已被上游大改（+550/-269），**只有图片级 `enable_vision_enhancement`，无表格模式**；prompt 目录改为 `internal/rag/prompts/`。
+- 实施中修正的两处落点判断：
+  - 前端开关不在 `web/src/pages/dataset/setting/`（v1.1.0 的解析选项改由 dataflow 画布承载），而在 `web/src/pages/agent/form/parser-form/vision-form-fields.tsx`，与视觉增强开关同处 `flow` 文案命名空间。
+  - 参数入口是解析组件**顶层**参数（与 `enable_vision_enhancement` 同级），而非 Track A 读取的 `inputs`/`setups` 路径；因此还需放行流水线参数白名单并给 15 个模板补默认值。
 
 ### R2 思考模式强制首轮检索 + 无引用回答可观测性 — 优先级高
 
@@ -134,18 +148,41 @@ Python 时代遗留。Go 栈对应的活开关是 `KC_COMPILE_CONCURRENCY`。修
 - `docker/patches/**` 覆盖层（8 个 Python 文件）与 `docker/docker-compose.yml` 中的 8 条 volume 挂载：目标路径（`/ragflow/api/...`、`/ragflow/deepdoc/...`、`/ragflow/rag/...`）在 v1.1.0 镜像中已不存在，移植会静默失效。上游 v1.1.0 的 compose 本就不含这些挂载，本分支保持原样。
 - Track A 的 Python 源码改动本体：随上游 Go 重写归档于 `archive/track-a-python-patches-20260912`，不再随主线维护。
 
-## 5. 验证方式
+## 5. 验证状态
+
+### 已验证
+
+| 项目 | 结果 |
+|---|---|
+| 前端类型检查 `tsc --noEmit` | 改动文件零错误；全量错误行数与合并前基线一致（1021 行，全部来自 `web/node_modules` 不完整：缺 `@storybook/react-webpack5`、`@xyflow/react`、`sonner`、`papaparse`、`xlsx` 等，与本分支改动无关） |
+| 15 个流水线模板 JSON | `JSON.parse` 全部通过；改动为纯插入（每文件 +2/-0），无编码或换行污染 |
+| 合并后仓库结构 | 纯 Go 结构，`rag/`、`deepdoc/`、`api/` 的 tracked 文件数为 0；相对上游 v1.1.0 仅 16（后随 R1 增加）个文件不同 |
+| 未跟踪工作产物 | 349 个本地文件（`tools/`、`docs/eval_*.json` 等）全部完好 |
+
+### **未**验证 —— 需要 Go 工具链
+
+本机未安装 Go（`go.mod` 要求 **1.27.4**），因此以下均未执行：
 
 ```bash
-# Go 编译
 go build ./...
-
-# 知识编译相关单测
-go test ./internal/ingestion/knowledge_compile/...
-
-# 前端类型检查
-cd web && npm run type-check
+go test ./internal/ingestion/component/...   # 含本次新增的两个表格转写单测
+gofmt -l internal/ web/                      # 格式检查
 ```
+
+R1 的 Go 改动（`vision_enhancement.go`、`parser.go`、`pipeline_params.go`、
+`templates.go`）与新增单测**只经过人工复核，未编译验证**，请在有 Go 环境的机器上
+先跑一遍上述三条命令。
 
 本地未跟踪的评测脚本与报告（`tools/`、`docs/eval_*.json` 等）原样保留在工作区，
 它们面向 v0.27.x 的 HTTP 接口，切到 v1.1.0 后需复核接口路径。
+
+## 6. 本分支提交序列
+
+| commit | 内容 |
+|---|---|
+| `41d49b3e0` | 部署层移植（MinerU compose、`.env` 定制、部署手册、验证脚本） |
+| `8ed4ef904` | R2 前端：无引用回答警示条（`c515cad00` 的前端半边移植） |
+| `9106ea11a` | 适配 v1.1.0 的 `useTranslate` 签名（返回 `{ t }`） |
+| `280f2623b` | **v1.1.0 合并**：并入 `fork/main`，27 个冲突逐个解决 |
+| `5e68d5cb3` | 文档：记录合并结果 |
+| `（R1 提交）` | 表格 VLM 转写增强落到 Go 栈 + 前端开关 + 单测 |

@@ -66,6 +66,7 @@
                     "component_name": "Parser",
                     "params": {
                         "enable_vision_enhancement": false,
+                        "table_vision_enhance": false,
                         "vlm": {
                             "llm_id": ""
                         },
@@ -232,6 +233,7 @@
                     "data": {
                         "form": {
                             "enable_vision_enhancement": false,
+                            "table_vision_enhance": false,
                             "vlm": {
                                 "llm_id": ""
                             },
