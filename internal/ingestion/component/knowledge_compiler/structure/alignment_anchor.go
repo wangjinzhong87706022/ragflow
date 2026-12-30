@@ -2,6 +2,7 @@ package structure
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"ragflow/internal/ingestion/component/knowledge_compiler/common"
@@ -10,6 +11,7 @@ import (
 // alignmentAnchorExisting captures the entity coverage already present in the
 // compiled products so anchor extraction only adds entities the model missed.
 type alignmentAnchorExisting struct {
+	prodIndex  int
 	entityType string
 	key        string
 	names      []string
@@ -17,7 +19,7 @@ type alignmentAnchorExisting struct {
 
 func collectAlignmentAnchorExisting(prods []common.Product) []alignmentAnchorExisting {
 	existing := make([]alignmentAnchorExisting, 0, len(prods))
-	for _, prod := range prods {
+	for idx, prod := range prods {
 		if common.MetaString(prod.Meta, "kind") != "entity" {
 			continue
 		}
@@ -40,6 +42,7 @@ func collectAlignmentAnchorExisting(prods []common.Product) []alignmentAnchorExi
 			names = append(names, metaName)
 		}
 		existing = append(existing, alignmentAnchorExisting{
+			prodIndex:  idx,
 			entityType: entityType,
 			key:        alignmentKey(entityType, name, stringOf(payload["description"])),
 			names:      names,
@@ -73,14 +76,172 @@ func alignmentRowCovered(row alignmentRow, existing []alignmentAnchorExisting) b
 		}
 		// Special anchor rows synthesize a canonical spelling that is not
 		// literal in the source (e.g. 主汛期汛限水位). A same-key heuristic
-		// surface entity (主汛期) does not cover the row; the anchor adds the
-		// canonical row so collapse can merge and keep the grounded surface
-		// form as an alias.
+		// surface entity (主汛期) does not cover the row; anchorAlignmentEntities
+		// replaces it with the canonical row and keeps the surface form as an
+		// alias instead of appending a duplicate entity.
 		if !special && item.key != "" && item.key == rowKey {
 			return true
 		}
 	}
 	return false
+}
+
+func findAlignmentAnchorTargets(existing []alignmentAnchorExisting, row alignmentRow) []alignmentAnchorExisting {
+	rowKey := row.entityType + ":" + row.key
+	var targets []alignmentAnchorExisting
+	for _, item := range existing {
+		if item.entityType == row.entityType && item.key == rowKey {
+			targets = append(targets, item)
+		}
+	}
+	return targets
+}
+
+func anchorDescriptionHasRequired(desc string, required []string) bool {
+	normDesc := normMention(desc)
+	for _, token := range required {
+		normToken := normMention(token)
+		if normToken != "" && !strings.Contains(normDesc, normToken) {
+			return false
+		}
+	}
+	return true
+}
+
+func anchorReplacementPayload(row alignmentRow, targets []alignmentAnchorExisting, prods []common.Product, chunkIDs, matchedAliases []string, snippet string, chunkTexts map[string]string) (map[string]any, map[string]string) {
+	base := map[string]any{}
+	var oldNames []string
+	allChunkIDs := append([]string{}, chunkIDs...)
+	mentionCount := 0
+	for ti, target := range targets {
+		prod := prods[target.prodIndex]
+		payload := parsePayload(prod.Content)
+		if payload != nil {
+			if ti == 0 {
+				base = clonePayload(payload)
+			}
+			for _, alias := range rawAliases(payload["aliases"]) {
+				oldNames = append(oldNames, strings.TrimSpace(alias))
+			}
+			if name := strings.TrimSpace(entityName(payload)); name != "" {
+				oldNames = append(oldNames, name)
+			}
+			if metaName := strings.TrimSpace(common.MetaString(prod.Meta, "name")); metaName != "" {
+				oldNames = append(oldNames, metaName)
+			}
+			count := mentionCountOf(payload)
+			if _, hasCount := payload["mention_count"]; !hasCount {
+				if metaCount, ok := common.MetaInt(prod.Meta, "mention_count"); ok && int(metaCount) > count {
+					count = int(metaCount)
+				}
+			}
+			mentionCount += count
+			allChunkIDs = append(allChunkIDs, rawChunkIDList(payload["source_chunk_ids"])...)
+			allChunkIDs = append(allChunkIDs, common.MetaStringSlice(prod.Meta, "source_chunk_ids")...)
+		}
+		oldNames = append(oldNames, target.names...)
+	}
+	allChunkIDs = cleanCitedIDs(allChunkIDs, chunkTexts)
+	citedText := ""
+	{
+		var parts []string
+		for _, cid := range allChunkIDs {
+			if text := chunkTexts[cid]; text != "" {
+				parts = append(parts, text)
+			}
+		}
+		citedText = strings.Join(parts, "\n")
+	}
+	desc := strings.TrimSpace(stringOf(base["description"]))
+	if desc == "" || !anchorDescriptionHasRequired(desc, row.require) {
+		desc = snippet
+	}
+	aliases := make([]string, 0)
+	addAlias := func(alias string) {
+		alias = strings.TrimSpace(alias)
+		if alias == "" || normMention(alias) == normMention(row.canonical) {
+			return
+		}
+		if citedText != "" && !mentionInText(alias, citedText) {
+			return
+		}
+		aliases = addAlignmentAlias(aliases, row.canonical, alias)
+	}
+	for _, alias := range rawAliases(base["aliases"]) {
+		addAlias(alias)
+	}
+	for _, alias := range oldNames {
+		addAlias(alias)
+	}
+	for _, alias := range matchedAliases {
+		addAlias(alias)
+	}
+	base["type"] = row.entityType
+	base["name"] = row.canonical
+	base["description"] = desc
+	base["source_chunk_ids"] = allChunkIDs
+	base["aliases"] = aliases
+	if mentionCount > 1 {
+		base["mention_count"] = mentionCount
+	}
+	renames := map[string]string{}
+	for _, old := range oldNames {
+		old = strings.TrimSpace(old)
+		if old != "" && normMention(old) != normMention(row.canonical) {
+			renames[old] = row.canonical
+		}
+	}
+	return base, renames
+}
+
+func rewriteAnchorRelationProducts(ctx context.Context, deps common.Deps, cfg CompileConfig, prods []common.Product, renames map[string]string) ([]common.Product, error) {
+	if len(renames) == 0 {
+		return prods, nil
+	}
+	srcField, tgtField := RelationMemberFields(cfg.ParserConfig)
+	changedIdx := make([]int, 0)
+	texts := make([]string, 0)
+	for i := range prods {
+		if common.MetaString(prods[i].Meta, "kind") != "relation" {
+			continue
+		}
+		payload := parsePayload(prods[i].Content)
+		if payload == nil || !rewriteRelationPayload(payload, renames, srcField, tgtField) {
+			continue
+		}
+		content := payloadJSON(payload)
+		prods[i].Content = content
+		idParts := []string{content, cfg.DocID}
+		if cfg.TemplateID != "" {
+			idParts = append(idParts, cfg.TemplateID)
+		}
+		prods[i].ID = common.StableRowID(idParts...)
+		if prods[i].Meta == nil {
+			prods[i].Meta = map[string]any{}
+		}
+		if from := relationEndpoint(payload, srcField, sourceEndpointAliases...); from != "" {
+			prods[i].Meta["from"] = from
+		}
+		if to := relationEndpoint(payload, tgtField, targetEndpointAliases...); to != "" {
+			prods[i].Meta["to"] = to
+		}
+		changedIdx = append(changedIdx, i)
+		texts = append(texts, payloadDescription(payload))
+	}
+	if len(changedIdx) == 0 {
+		return prods, nil
+	}
+	vectors, err := deps.Embed.Encode(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	if len(vectors) != len(changedIdx) {
+		return nil, fmt.Errorf("knowledge_compiler: anchor relation embedding count mismatch (%d vs %d)", len(vectors), len(changedIdx))
+	}
+	for k, idx := range changedIdx {
+		prods[idx].Vector = vectors[k]
+	}
+	return prods, nil
 }
 
 type alignmentAnchorChunk struct {
@@ -245,7 +406,11 @@ func matchAlignmentAnchor(row alignmentRow, chunkTexts map[string]string) ([]str
 // match_any/require synthesize a canonical label (flood-limit levels) while
 // keeping the grounded surface token as an alias.
 func anchorAlignmentEntities(ctx context.Context, deps common.Deps, cfg CompileConfig, prods []common.Product, chunkTexts map[string]string) ([]common.Product, error) {
-	if len(prods) == 0 || len(chunkTexts) == 0 {
+	if len(chunkTexts) == 0 {
+		return prods, nil
+	}
+	globalRules := common.Localize(common.Get(cfg.ParserConfig, "global_rules"), cfg.Lang)
+	if !alignmentRulesReferenced(globalRules) {
 		return prods, nil
 	}
 	rows := alignmentRows()
@@ -253,6 +418,8 @@ func anchorAlignmentEntities(ctx context.Context, deps common.Deps, cfg CompileC
 		return prods, nil
 	}
 	existing := collectAlignmentAnchorExisting(prods)
+	replaced := map[int]bool{}
+	renames := map[string]string{}
 	var payloads []map[string]any
 	var sources []string
 	for _, row := range rows {
@@ -267,6 +434,30 @@ func anchorAlignmentEntities(ctx context.Context, deps common.Deps, cfg CompileC
 		chunkIDs, aliases, snippet := matchAlignmentAnchor(row, chunkTexts)
 		if len(chunkIDs) == 0 {
 			continue
+		}
+		special := len(row.matchAny) > 0 || len(row.require) > 0
+		if special {
+			if targets := findAlignmentAnchorTargets(existing, row); len(targets) > 0 {
+				payload, repl := anchorReplacementPayload(row, targets, prods, chunkIDs, aliases, snippet, chunkTexts)
+				for _, target := range targets {
+					replaced[target.prodIndex] = true
+				}
+				for old, canonical := range repl {
+					renames[old] = canonical
+				}
+				payloads = append(payloads, payload)
+				for _, chunkID := range chunkIDs {
+					if text := chunkTexts[chunkID]; text != "" {
+						sources = append(sources, text)
+					}
+				}
+				existing = append(existing, alignmentAnchorExisting{
+					entityType: row.entityType,
+					key:        row.entityType + ":" + row.key,
+					names:      append([]string{row.canonical}, aliases...),
+				})
+				continue
+			}
 		}
 		payload := map[string]any{
 			"type":             row.entityType,
@@ -295,8 +486,17 @@ func anchorAlignmentEntities(ctx context.Context, deps common.Deps, cfg CompileC
 	if err != nil {
 		return nil, err
 	}
-	out := make([]common.Product, 0, len(prods)+len(rowsBuilt))
-	out = append(out, prods...)
+	out := make([]common.Product, 0, len(prods)-len(replaced)+len(rowsBuilt))
+	for idx, prod := range prods {
+		if replaced[idx] {
+			continue
+		}
+		out = append(out, prod)
+	}
+	out, err = rewriteAnchorRelationProducts(ctx, deps, cfg, out, renames)
+	if err != nil {
+		return nil, err
+	}
 	out = append(out, rowsBuilt...)
 	return out, nil
 }

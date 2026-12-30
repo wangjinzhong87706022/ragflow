@@ -555,7 +555,8 @@ func TestP1AlignmentAnchorExtraction(t *testing.T) {
 		Content: payloadJSON(map[string]any{"type": "organization", "name": "桃曲坡水库灌溉中心", "description": "桃曲坡水库灌溉中心"}),
 		Meta:    map[string]any{"kind": "entity", "name": "桃曲坡水库灌溉中心"},
 	}
-	cfg := CompileConfig{Type: TypeHypergraph, DocID: "d1", TenantID: "t1", Variant: common.VariantStructure}
+	cfg := CompileConfig{Type: TypeHypergraph, DocID: "d1", TenantID: "t1", Variant: common.VariantStructure,
+		ParserConfig: map[string]any{"global_rules": "Follow reservoir_alignment.yaml rules"}}
 	deps := common.Deps{Embed: hashEmbedder{dim: 8}}
 	out, err := anchorAlignmentEntities(context.Background(), deps, cfg, []common.Product{seed}, chunks)
 	if err != nil {
@@ -613,6 +614,91 @@ func TestP1AlignmentAnchorExtraction(t *testing.T) {
 	}
 }
 
+func TestP1AlignmentAnchorRequiresTemplateReference(t *testing.T) {
+	chunks := map[string]string{
+		"c1": "主汛期为7、8、9月份,汛限水位786.8米；次汛期为6、10月份，汛限水位788.0米。",
+	}
+	seed := common.Product{
+		Content: payloadJSON(map[string]any{"type": "organization", "name": "桃曲坡水库灌溉中心", "description": "桃曲坡水库灌溉中心"}),
+		Meta:    map[string]any{"kind": "entity", "name": "桃曲坡水库灌溉中心"},
+	}
+	cfg := CompileConfig{Type: TypeHypergraph, DocID: "d1", TenantID: "t1", Variant: common.VariantStructure,
+		ParserConfig: map[string]any{"global_rules": "Generic extraction rules"}}
+	out, err := anchorAlignmentEntities(context.Background(), common.Deps{Embed: hashEmbedder{dim: 8}}, cfg, []common.Product{seed}, chunks)
+	if err != nil {
+		t.Fatalf("anchorAlignmentEntities: %v", err)
+	}
+	if len(out) != 1 {
+		t.Fatalf("anchor must not run without an alignment-table reference, got %d products", len(out))
+	}
+}
+
+func TestP1AlignmentAnchorEmptyProducts(t *testing.T) {
+	chunks := map[string]string{
+		"c1": "主汛期为7、8、9月份,汛限水位786.8米。",
+	}
+	cfg := CompileConfig{Type: TypeHypergraph, DocID: "d1", TenantID: "t1", Variant: common.VariantStructure,
+		ParserConfig: map[string]any{"global_rules": "【对齐与归一化】"}}
+	out, err := anchorAlignmentEntities(context.Background(), common.Deps{Embed: hashEmbedder{dim: 8}}, cfg, nil, chunks)
+	if err != nil {
+		t.Fatalf("anchorAlignmentEntities: %v", err)
+	}
+	found := false
+	for _, prod := range out {
+		payload := parsePayload(prod.Content)
+		if stringOf(payload["name"]) == "主汛期汛限水位" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("empty extraction should still anchor alignment entities, got %d products", len(out))
+	}
+}
+
+func TestP1AlignmentAnchorReplacesSpecialSurfaceEntityAndRewritesRelation(t *testing.T) {
+	chunks := map[string]string{
+		"c1": "主汛期为7、8、9月份,汛限水位786.8米；次汛期为6、10月份，汛限水位788.0米。",
+	}
+	surface := common.Product{
+		Content: payloadJSON(map[string]any{"type": "constraint", "name": "主汛期", "description": "主汛期"}),
+		Meta:    map[string]any{"kind": "entity", "name": "主汛期", "entity_type": "constraint", "source_chunk_ids": []string{"c1"}},
+	}
+	relation := common.Product{
+		Content: payloadJSON(map[string]any{"from": "主汛期", "to": "加强巡查", "type": "constrains", "description": "主汛期应加强巡查"}),
+		Meta:    map[string]any{"kind": "relation", "from": "主汛期", "to": "加强巡查", "relation_type": "constrains", "source_chunk_ids": []string{"c1"}},
+	}
+	cfg := CompileConfig{Type: TypeHypergraph, DocID: "d1", TenantID: "t1", Variant: common.VariantStructure,
+		ParserConfig: map[string]any{"global_rules": "Follow reservoir_alignment.yaml rules"}}
+	out, err := anchorAlignmentEntities(context.Background(), common.Deps{Embed: hashEmbedder{dim: 8}}, cfg, []common.Product{surface, relation}, chunks)
+	if err != nil {
+		t.Fatalf("anchorAlignmentEntities: %v", err)
+	}
+	var canonical map[string]any
+	for _, prod := range out {
+		payload := parsePayload(prod.Content)
+		if common.MetaString(prod.Meta, "kind") == "entity" && stringOf(payload["name"]) == "主汛期" {
+			t.Fatalf("surface flood-limit entity must be replaced, not kept: %+v", payload)
+		}
+		if stringOf(payload["name"]) == "主汛期汛限水位" {
+			canonical = payload
+		}
+		if common.MetaString(prod.Meta, "kind") == "relation" {
+			if stringOf(payload["from"]) != "主汛期汛限水位" {
+				t.Fatalf("relation endpoint not rewritten: %+v", payload)
+			}
+		}
+	}
+	if canonical == nil {
+		t.Fatalf("missing canonical anchored entity")
+	}
+	if !containsString(rawAliases(canonical["aliases"]), "主汛期") {
+		t.Fatalf("canonical entity lost grounded alias: %v", canonical["aliases"])
+	}
+	if desc := stringOf(canonical["description"]); !strings.Contains(desc, "786.8") {
+		t.Fatalf("canonical description should use grounded snippet: %q", desc)
+	}
+}
+
 func TestP1AlignmentAnchorRequiresFloodLevelNumber(t *testing.T) {
 	chunks := map[string]string{
 		"c1": "主汛期为7、8、9月份，但本块没有水位数值。",
@@ -621,7 +707,8 @@ func TestP1AlignmentAnchorRequiresFloodLevelNumber(t *testing.T) {
 		Content: payloadJSON(map[string]any{"type": "organization", "name": "桃曲坡水库灌溉中心", "description": "桃曲坡水库灌溉中心"}),
 		Meta:    map[string]any{"kind": "entity", "name": "桃曲坡水库灌溉中心"},
 	}
-	cfg := CompileConfig{Type: TypeHypergraph, DocID: "d1", TenantID: "t1", Variant: common.VariantStructure}
+	cfg := CompileConfig{Type: TypeHypergraph, DocID: "d1", TenantID: "t1", Variant: common.VariantStructure,
+		ParserConfig: map[string]any{"global_rules": "Follow reservoir_alignment.yaml rules"}}
 	out, err := anchorAlignmentEntities(context.Background(), common.Deps{Embed: hashEmbedder{dim: 8}}, cfg, []common.Product{seed}, chunks)
 	if err != nil {
 		t.Fatalf("anchorAlignmentEntities: %v", err)

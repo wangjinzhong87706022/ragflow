@@ -339,6 +339,43 @@ func sortedStrings(in []string) string {
 	return strings.Join(copied, ",")
 }
 
+func TestWriteMergedStructureAliasOldRowSupersededByAffectedDocs(t *testing.T) {
+	kb := "kb1"
+	existing := datasetEntityRow(t, kb, "tpl1", "旧名", "organization", "old desc", "graph", "knowledge_graph", []string{"docA"}, []string{"cA-old"}, map[string]int{"docA": 2})
+	eng := newIncrementalStructureEngine(existing)
+	w := engineWriter{eng: eng}
+	buckets := []StructureBucket{{
+		Name: "新名", Type: "organization", Description: "new desc", Aliases: []string{"旧名"},
+		SourceDocIDs: []string{"docA"}, SourceChunkIDs: []string{"cA-new"},
+		CompileKwd: "knowledge_graph", TemplateID: "tpl1", TemplateKind: "knowledge_graph",
+		MentionByDoc: map[string]int{"docA": 2}, MentionCount: 2,
+	}}
+	scope := StructureMergeScope{AffectedDocs: map[string][]string{"docA": nil}}
+	if err := w.WriteMergedStructure(context.Background(), "t1", kb, buckets, scope); err != nil {
+		t.Fatalf("WriteMergedStructure: %v", err)
+	}
+	rows := engineDatasetRows(eng, "entity")
+	if len(rows) != 1 {
+		t.Fatalf("dataset entity rows = %+v, want only the new row", rows)
+	}
+	row := rows[0]
+	if got := structureString(row["name_kwd"]); got != "新名" {
+		t.Fatalf("name_kwd = %q, want 新名", got)
+	}
+	payload := structureRowPayload(row)
+	if desc := structureString(payload["description"]); strings.Contains(desc, "old desc") || !strings.Contains(desc, "new desc") {
+		t.Fatalf("old superseded description leaked into row: %q", desc)
+	}
+	mentions := mentionCountsFromPayload(payload)
+	if mentions["docA"] != 2 {
+		t.Fatalf("mention counts = %v, want docA=2 without old-row double counting", mentions)
+	}
+	sources := firstStringSlice(row["source_doc_ids"])
+	if len(sources) != 1 || sources[0] != "docA" {
+		t.Fatalf("source_doc_ids = %v, want [docA]", sources)
+	}
+}
+
 func TestWriteMergedStructureExclusiveDocContributionDeleted(t *testing.T) {
 	kb := "kb1"
 	existing := datasetEntityRow(t, kb, "tpl1", "OnlyA", "component", "A desc", "graph", "knowledge_graph", []string{"docA"}, []string{"cA"}, map[string]int{"docA": 2})

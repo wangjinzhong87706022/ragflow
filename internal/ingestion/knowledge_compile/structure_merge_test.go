@@ -556,6 +556,78 @@ func TestMergeStructureDataset_UnionsAliasesAndRedirectsRelations(t *testing.T) 
 	}
 }
 
+func TestMergeStructureDataset_DoesNotMergeDistinctPersonNames(t *testing.T) {
+	c := &Consumer{writer: &fakeWriter{}}
+	products := []kccommon.Product{
+		{Variant: kccommon.VariantStructure, DocID: "d1", Content: "a1", Meta: map[string]any{"kind": "entity", "name": "王伟", "entity_type": "person"}},
+		{Variant: kccommon.VariantStructure, DocID: "d2", Content: "a2", Meta: map[string]any{"kind": "entity", "name": "王伟东", "entity_type": "person"}},
+		{Variant: kccommon.VariantStructure, DocID: "d1", Content: "b1", Meta: map[string]any{"kind": "entity", "name": "张伟民", "entity_type": "person"}},
+		{Variant: kccommon.VariantStructure, DocID: "d2", Content: "b2", Meta: map[string]any{"kind": "entity", "name": "张伟明", "entity_type": "person"}},
+	}
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products, StructureMergeScope{}); err != nil {
+		t.Fatalf("mergeStructureDataset: %v", err)
+	}
+	buckets := c.writer.(*fakeWriter).buckets
+	names := map[string]bool{}
+	for _, b := range buckets {
+		names[b.Name] = true
+	}
+	for _, want := range []string{"王伟", "王伟东", "张伟民", "张伟明"} {
+		if !names[want] {
+			t.Fatalf("distinct person %q was merged away: %+v", want, names)
+		}
+	}
+	if len(buckets) != 4 {
+		t.Fatalf("person buckets = %d, want 4 distinct people: %+v", len(buckets), buckets)
+	}
+}
+
+func TestMergeStructureDataset_GenericAliasDoesNotCollapseEntities(t *testing.T) {
+	c := &Consumer{writer: &fakeWriter{}}
+	products := []kccommon.Product{
+		{Variant: kccommon.VariantStructure, DocID: "d1",
+			Content: `{"name":"甲中心","type":"organization","description":"甲","aliases":["中心"]}`,
+			Meta:    map[string]any{"kind": "entity", "name": "甲中心", "entity_type": "organization"}},
+		{Variant: kccommon.VariantStructure, DocID: "d1",
+			Content: `{"name":"乙中心","type":"organization","description":"乙","aliases":["中心"]}`,
+			Meta:    map[string]any{"kind": "entity", "name": "乙中心", "entity_type": "organization"}},
+		{Variant: kccommon.VariantStructure, DocID: "d1",
+			Content: `{"name":"中心","type":"organization","description":"泛称中心"}`,
+			Meta:    map[string]any{"kind": "entity", "name": "中心", "entity_type": "organization"}},
+	}
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products, StructureMergeScope{}); err != nil {
+		t.Fatalf("mergeStructureDataset: %v", err)
+	}
+	buckets := c.writer.(*fakeWriter).buckets
+	names := map[string]bool{}
+	for _, b := range buckets {
+		names[b.Name] = true
+	}
+	for _, want := range []string{"甲中心", "乙中心", "中心"} {
+		if !names[want] {
+			t.Fatalf("generic alias collapsed entity %q: %+v", want, names)
+		}
+	}
+}
+
+func TestStructureAliasResolverSkipsCompoundActions(t *testing.T) {
+	products := []kccommon.Product{
+		{Variant: kccommon.VariantStructure, TemplateID: "tpl1",
+			Content: `{"name":"全开低放水洞并逐步开启溢洪道闸门泄洪","type":"response","aliases":["开闸泄洪"]}`,
+			Meta:    map[string]any{"kind": "entity", "name": "全开低放水洞并逐步开启溢洪道闸门泄洪", "entity_type": "response"}},
+		{Variant: kccommon.VariantStructure, TemplateID: "tpl1",
+			Content: `{"name":"开闸泄洪","type":"response"}`,
+			Meta:    map[string]any{"kind": "entity", "name": "开闸泄洪", "entity_type": "response"}},
+	}
+	resolver := buildStructureAliasResolver(products, func(string) NormalizationConfig {
+		return NormalizationConfig{DropCompoundActions: true}
+	})
+	group := structureAliasGroup{template: "tpl1", ckwd: compileKwdForVariant(kccommon.VariantStructure)}
+	if got := resolver.canonicalName(group, "开闸泄洪"); got != "开闸泄洪" {
+		t.Fatalf("compound action leaked into resolver: canonical = %q", got)
+	}
+}
+
 func TestMergeStructureDataset_PersonWhitespaceAndTypoCanonicalization(t *testing.T) {
 	c := &Consumer{writer: &fakeWriter{}}
 	products := []kccommon.Product{

@@ -806,6 +806,11 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 			continue
 		}
 		newIndex[structureBucketIdentity(buckets[i])] = i
+		setAliasIndex := func(identity string, idx int) {
+			if _, exists := aliasIndex[identity]; !exists {
+				aliasIndex[identity] = idx
+			}
+		}
 		isRelation := buckets[i].FromEntity != "" || buckets[i].ToEntity != ""
 		if isRelation {
 			group := structureBucketGroup(buckets[i])
@@ -821,7 +826,7 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 						probe.RelationType = relType
 						probe.FromEntity = fromForm
 						probe.ToEntity = toForm
-						aliasIndex[structureBucketIdentity(probe)] = i
+						setAliasIndex(structureBucketIdentity(probe), i)
 					}
 				}
 				if ti > 0 {
@@ -831,7 +836,7 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 							probe.RelationType = relType
 							probe.FromEntity = toForm
 							probe.ToEntity = fromForm
-							aliasIndex[structureBucketIdentity(probe)] = i
+							setAliasIndex(structureBucketIdentity(probe), i)
 						}
 					}
 				}
@@ -839,13 +844,13 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 			continue
 		}
 		for _, old := range buckets[i].OriginalNames {
-			aliasIndex[structureBucketIdentityWith(buckets[i], old, "", "")] = i
+			setAliasIndex(structureBucketIdentityWith(buckets[i], old, "", ""), i)
 		}
 		for _, alias := range buckets[i].Aliases {
 			if strings.TrimSpace(alias) == "" {
 				continue
 			}
-			aliasIndex[structureBucketIdentityWith(buckets[i], alias, "", "")] = i
+			setAliasIndex(structureBucketIdentityWith(buckets[i], alias, "", ""), i)
 		}
 	}
 	if len(newIndex) == 0 && len(scope.AffectedDocs) == 0 {
@@ -924,10 +929,34 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 				if !structureBucketWritable(*bucket) {
 					continue
 				}
-				bucket.SourceDocIDs = common.AppendUnique(bucket.SourceDocIDs, firstStringSlice(row["source_doc_ids"]))
-				bucket.SourceChunkIDs = common.AppendUnique(bucket.SourceChunkIDs, firstStringSlice(row["source_chunk_ids"]))
+				rowVariant := structureRowVariant(row)
+				oldSources := firstStringSlice(row["source_doc_ids"])
+				unaffectedSources := make([]string, 0, len(oldSources))
+				unaffectedSet := map[string]bool{}
+				hadAffectedSource := false
+				for _, docID := range oldSources {
+					if docID == "" {
+						continue
+					}
+					if variants, ok := scope.AffectedDocs[docID]; ok && scopeVariantMatches(variants, rowVariant) {
+						hadAffectedSource = true
+						continue
+					}
+					unaffectedSources = append(unaffectedSources, docID)
+					unaffectedSet[docID] = true
+				}
+				// A row contributed only by documents this batch rebuilt is fully
+				// superseded by the new bucket; keeping its old description, chunks
+				// or mention counts would duplicate the fresh contribution.
+				if len(oldSources) > 0 && len(unaffectedSources) == 0 {
+					if id := structureString(row["id"]); id != "" {
+						deleteSet[id] = true
+					}
+					continue
+				}
+				bucket.SourceDocIDs = common.AppendUnique(bucket.SourceDocIDs, unaffectedSources)
+				rowPayload := structureRowPayload(row)
 				if bucket.FromEntity == "" && bucket.ToEntity == "" {
-					rowPayload := structureRowPayload(row)
 					oldName := structureString(row["name_kwd"])
 					if oldName == "" {
 						oldName = structureString(rowPayload["name"])
@@ -937,6 +966,7 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 					}
 					bucket.Aliases = common.AppendUnique(bucket.Aliases, structurePayloadAliases(rowPayload))
 				}
+				bucket.SourceChunkIDs = common.AppendUnique(bucket.SourceChunkIDs, firstStringSlice(row["source_chunk_ids"]))
 				if desc := structureRowDescription(row); desc != "" && !containsDescriptionSegment([]string{bucket.Description}, desc) {
 					if bucket.Description != "" {
 						bucket.Description += "\n"
@@ -945,7 +975,11 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 				}
 				bucket.Confidence = strongerStructureConfidence(bucket.Confidence, structureRowConfidence(row))
 				mergeStructureCreateTime(bucket, row)
-				mergeMentionCounts(bucket, structureRowPayload(row))
+				if hadAffectedSource {
+					mergeMentionCountsForDocs(bucket, rowPayload, unaffectedSet)
+				} else {
+					mergeMentionCounts(bucket, rowPayload)
+				}
 				if id := structureString(row["id"]); id != "" {
 					deleteSet[id] = true
 				}
@@ -1723,6 +1757,18 @@ func mentionCountsFromPayload(payload map[string]any) map[string]int {
 func mergeMentionCounts(bucket *StructureBucket, payload map[string]any) {
 	for docID, n := range mentionCountsFromPayload(payload) {
 		if n <= 0 {
+			continue
+		}
+		if bucket.MentionByDoc == nil {
+			bucket.MentionByDoc = map[string]int{}
+		}
+		bucket.MentionByDoc[docID] += n
+	}
+}
+
+func mergeMentionCountsForDocs(bucket *StructureBucket, payload map[string]any, docs map[string]bool) {
+	for docID, n := range mentionCountsFromPayload(payload) {
+		if n <= 0 || !docs[docID] {
 			continue
 		}
 		if bucket.MentionByDoc == nil {

@@ -23,7 +23,6 @@ type structureAliasNode struct {
 	displays     map[string]int
 	rawForms     map[string]bool
 	primaryCount int
-	types        map[string]int
 	hints        map[string]int
 	softAliases  map[string]string // alias key -> display
 	order        int
@@ -80,7 +79,6 @@ func (s *structureAliasState) node(key string) *structureAliasNode {
 		key:         key,
 		displays:    map[string]int{},
 		rawForms:    map[string]bool{},
-		types:       map[string]int{},
 		hints:       map[string]int{},
 		softAliases: map[string]string{},
 		order:       s.next,
@@ -177,19 +175,9 @@ type structureAliasComponent struct {
 	displays     map[string]int
 	rawForms     map[string]bool
 	primaryCount int
-	types        map[string]int
 	hints        map[string]int
 	softAliases  map[string]string
 	order        int
-}
-
-type structureAliasComponentInfo struct {
-	root      string
-	canonical string
-	person    bool
-	hinted    bool
-	freq      int
-	order     int
 }
 
 func buildStructureAliasResolver(products []kccommon.Product, normalizationFor func(string) NormalizationConfig) *structureAliasResolver {
@@ -237,6 +225,9 @@ func buildStructureAliasResolver(products []kccommon.Product, normalizationFor f
 			normName = rawName
 		}
 		typ = norm.PreferredType(normName, typ)
+		if norm.IsCompoundAction(normName, typ) || norm.IsCompoundAction(rawName, typ) {
+			continue
+		}
 		person := structureIsPersonType(typ)
 		primaryDisplay := normName
 		if person {
@@ -302,9 +293,6 @@ func buildStructureAliasResolver(products []kccommon.Product, normalizationFor f
 		primaryNode.rawForms[rawName] = true
 		primaryNode.rawForms[normName] = true
 		primaryNode.primaryCount++
-		if typ != "" {
-			primaryNode.types[typ]++
-		}
 
 		if alignmentCanonical != "" {
 			hintKey := structureEntityLookupKey(alignmentCanonical, person)
@@ -358,10 +346,8 @@ func buildStructureAliasResolver(products []kccommon.Product, normalizationFor f
 	}
 	for group, state := range stateByGroup {
 		components := collectStructureAliasComponents(state)
-		mergeStructurePersonTypoComponents(state, components, normalizationFor, group)
-		components = collectStructureAliasComponents(state)
-
 		canonicalTable := map[string]string{}
+		canonicalKeys := map[string]bool{}
 		formTable := map[string][]string{}
 		aliasCandidates := map[string]map[string]string{}
 		for _, component := range components {
@@ -372,39 +358,33 @@ func buildStructureAliasResolver(products []kccommon.Product, normalizationFor f
 			canonicalKey := normalizedStructureEntityName(canonical)
 			forms := collectStructureAliasForms(component, canonical)
 			formTable[canonicalKey] = forms
-			for _, node := range component.nodes {
-				if table := aliasCandidates[node.key]; table == nil {
-					aliasCandidates[node.key] = map[string]string{canonical: canonical}
-				} else {
-					table[canonical] = canonical
-				}
-				for aliasKey, display := range node.softAliases {
-					if table := aliasCandidates[aliasKey]; table == nil {
-						aliasCandidates[aliasKey] = map[string]string{canonical: display}
-					} else {
-						table[canonical] = display
-					}
-				}
-			}
 			for _, key := range structureAliasLookupKeys(canonical) {
 				canonicalTable[key] = canonical
+				canonicalKeys[key] = true
 			}
 			for _, form := range forms {
+				form = strings.TrimSpace(form)
+				if form == "" || isGenericStructureAlias(form) {
+					continue
+				}
 				for _, key := range structureAliasLookupKeys(form) {
-					canonicalTable[key] = canonical
+					table := aliasCandidates[key]
+					if table == nil {
+						table = map[string]string{}
+						aliasCandidates[key] = table
+					}
+					table[canonical] = canonical
 				}
 			}
 		}
 		for key, candidates := range aliasCandidates {
-			if len(candidates) != 1 {
+			if canonicalKeys[key] || len(candidates) != 1 {
 				continue
 			}
-			canonical := ""
-			for _, value := range candidates {
-				canonical = value
-			}
-			if canonical != "" {
-				canonicalTable[key] = canonical
+			for canonical := range candidates {
+				if canonical != "" {
+					canonicalTable[key] = canonical
+				}
 			}
 		}
 		resolver.canonical[group] = canonicalTable
@@ -424,7 +404,6 @@ func collectStructureAliasComponents(state *structureAliasState) []*structureAli
 				root:        root,
 				displays:    map[string]int{},
 				rawForms:    map[string]bool{},
-				types:       map[string]int{},
 				hints:       map[string]int{},
 				softAliases: map[string]string{},
 				order:       node.order,
@@ -442,9 +421,6 @@ func collectStructureAliasComponents(state *structureAliasState) []*structureAli
 		}
 		for raw := range node.rawForms {
 			component.rawForms[raw] = true
-		}
-		for typ, count := range node.types {
-			component.types[typ] += count
 		}
 		for hint, count := range node.hints {
 			component.hints[hint] += count
@@ -581,137 +557,4 @@ func collectStructureAliasForms(component *structureAliasComponent, canonical st
 	}
 	sort.Strings(forms)
 	return forms
-}
-
-func structurePersonComponentInfo(component *structureAliasComponent) structureAliasComponentInfo {
-	info := structureAliasComponentInfo{
-		root:      component.root,
-		canonical: selectStructureAliasCanonical(component),
-		freq:      component.primaryCount,
-		order:     component.order,
-	}
-	personCount := 0
-	otherCount := 0
-	for typ, count := range component.types {
-		if structureIsPersonType(typ) {
-			personCount += count
-		} else {
-			otherCount += count
-		}
-	}
-	info.person = personCount > 0 && personCount >= otherCount
-	info.hinted = len(component.hints) > 0
-	return info
-}
-
-func mergeStructurePersonTypoComponents(state *structureAliasState, components []*structureAliasComponent, normalizationFor func(string) NormalizationConfig, group structureAliasGroup) {
-	if len(components) < 2 {
-		return
-	}
-	infos := make([]structureAliasComponentInfo, 0, len(components))
-	for _, component := range components {
-		info := structurePersonComponentInfo(component)
-		if info.person && info.canonical != "" && info.freq > 0 {
-			infos = append(infos, info)
-		}
-	}
-	if len(infos) < 2 {
-		return
-	}
-	sort.SliceStable(infos, func(i, j int) bool {
-		if infos[i].freq != infos[j].freq {
-			return infos[i].freq > infos[j].freq
-		}
-		if len([]rune(infos[i].canonical)) != len([]rune(infos[j].canonical)) {
-			return len([]rune(infos[i].canonical)) > len([]rune(infos[j].canonical))
-		}
-		if infos[i].order != infos[j].order {
-			return infos[i].order < infos[j].order
-		}
-		return infos[i].canonical < infos[j].canonical
-	})
-	for i := 1; i < len(infos); i++ {
-		low := infos[i]
-		if low.hinted {
-			continue
-		}
-		// _ = normalizationFor // typo merging is intentionally name-only; keep
-		// the signature scoped to the merge pipeline while no template-specific
-		// rule is needed yet.
-		best := -1
-		for j := 0; j < i; j++ {
-			high := infos[j]
-			if high.freq <= low.freq || !high.person {
-				continue
-			}
-			if !structurePersonNamesLookLikeVariant(low.canonical, high.canonical, low.freq) {
-				continue
-			}
-			best = j
-			break
-		}
-		if best >= 0 {
-			state.union(low.root, infos[best].root)
-		}
-	}
-	_ = normalizationFor
-}
-
-func structurePersonNamesLookLikeVariant(low, high string, lowFreq int) bool {
-	low = normalizedStructureEntityName(structureCompactName(low))
-	high = normalizedStructureEntityName(structureCompactName(high))
-	if low == "" || high == "" || low == high {
-		return false
-	}
-	lowRunes := []rune(low)
-	highRunes := []rune(high)
-	if len(lowRunes) < 2 || len(highRunes) < 2 {
-		return false
-	}
-	// A short or prefixed/suffixed OCR variant of a full name: 绥鹏 -> 叶绥鹏,
-	// 宁同永锋 -> 同永锋, 纪李建邦 -> 李建邦. Require a strict frequency gap so
-	// two real names with equal support stay separate.
-	if lowFreq <= 2 {
-		if strings.Contains(high, low) || strings.Contains(low, high) {
-			short, long := lowRunes, highRunes
-			if len(lowRunes) > len(highRunes) {
-				short, long = highRunes, lowRunes
-			}
-			if len(short) >= 2 && len(long)-len(short) <= 2 {
-				return true
-			}
-		}
-	}
-	// Single-observation substitution typo on a 3+ rune name with high
-	// character overlap (政党焕 -> 党焕宁).
-	if lowFreq == 1 && len(lowRunes) == len(highRunes) && len(lowRunes) >= 3 {
-		if longestCommonSubsequenceRunes(lowRunes, highRunes) >= len(lowRunes)-1 {
-			return true
-		}
-	}
-	return false
-}
-
-func longestCommonSubsequenceRunes(a, b []rune) int {
-	if len(a) == 0 || len(b) == 0 {
-		return 0
-	}
-	prev := make([]int, len(b)+1)
-	cur := make([]int, len(b)+1)
-	for i := 1; i <= len(a); i++ {
-		for j := 1; j <= len(b); j++ {
-			if a[i-1] == b[j-1] {
-				cur[j] = prev[j-1] + 1
-			} else if prev[j] >= cur[j-1] {
-				cur[j] = prev[j]
-			} else {
-				cur[j] = cur[j-1]
-			}
-		}
-		prev, cur = cur, prev
-		for j := range cur {
-			cur[j] = 0
-		}
-	}
-	return prev[len(b)]
 }

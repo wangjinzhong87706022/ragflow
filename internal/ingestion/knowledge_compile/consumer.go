@@ -1787,9 +1787,63 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 	// Pre-index entity types and drop compound action entities before bucketing
 	// relations. Their names violate the template's atomic-action rule, and
 	// their edges would otherwise survive as weak/inverted relationships.
-	entityTypeByName := map[string]string{}
-	droppedNames := map[string]bool{}
+	// All three maps are scoped by (template, compile kind) so one template's
+	// dropped/typed names cannot affect another template in the same batch.
+	entityTypeByGroup := map[structureAliasGroup]map[string]string{}
+	droppedByGroup := map[structureAliasGroup]map[string]bool{}
 	knownEntities := map[structureAliasGroup]map[string]bool{}
+	markDropped := func(group structureAliasGroup, name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		table := droppedByGroup[group]
+		if table == nil {
+			table = map[string]bool{}
+			droppedByGroup[group] = table
+		}
+		table[name] = true
+	}
+	isDropped := func(group structureAliasGroup, name string) bool {
+		table := droppedByGroup[group]
+		if table == nil {
+			return false
+		}
+		return table[strings.TrimSpace(name)]
+	}
+	setEntityType := func(group structureAliasGroup, name, typ string) {
+		name = strings.TrimSpace(name)
+		if name == "" || typ == "" {
+			return
+		}
+		table := entityTypeByGroup[group]
+		if table == nil {
+			table = map[string]string{}
+			entityTypeByGroup[group] = table
+		}
+		table[name] = typ
+	}
+	setEntityTypeIfAbsent := func(group structureAliasGroup, name, typ string) {
+		name = strings.TrimSpace(name)
+		if name == "" || typ == "" {
+			return
+		}
+		table := entityTypeByGroup[group]
+		if table == nil {
+			table = map[string]string{}
+			entityTypeByGroup[group] = table
+		}
+		if _, ok := table[name]; !ok {
+			table[name] = typ
+		}
+	}
+	entityTypeFor := func(group structureAliasGroup, name string) string {
+		table := entityTypeByGroup[group]
+		if table == nil {
+			return ""
+		}
+		return table[strings.TrimSpace(name)]
+	}
 	markKnownEntity := func(group structureAliasGroup, name string) {
 		key := normalizedStructureEntityName(name)
 		if key == "" {
@@ -1820,7 +1874,8 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		}
 		norm := normalizationFor(p.TemplateID)
 		group, _ := productGroup(p)
-		name := norm.CanonicalEntityName(rawName)
+		nameCanonical := norm.CanonicalEntityName(rawName)
+		name := nameCanonical
 		if resolved := resolver.canonicalName(group, rawName); resolved != "" {
 			name = resolved
 		}
@@ -1836,21 +1891,19 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		}
 		typ = norm.PreferredType(name, typ)
 		if norm.IsCompoundAction(name, typ) {
-			droppedNames[name] = true
-			droppedNames[norm.CanonicalEntityName(rawName)] = true
-			droppedNames[rawName] = true
+			markDropped(group, name)
+			markDropped(group, norm.CanonicalEntityName(rawName))
+			markDropped(group, rawName)
 			continue
 		}
-		entityTypeByName[name] = typ
-		if _, ok := entityTypeByName[rawName]; !ok {
-			entityTypeByName[rawName] = typ
-		}
+		setEntityType(group, name, typ)
+		setEntityTypeIfAbsent(group, rawName, typ)
+		setEntityTypeIfAbsent(group, nameCanonical, typ)
 		markKnownEntity(group, name)
 		markKnownEntity(group, rawName)
+		markKnownEntity(group, nameCanonical)
 		for _, alias := range resolver.aliases(group, name) {
-			if _, ok := entityTypeByName[alias]; !ok {
-				entityTypeByName[alias] = typ
-			}
+			setEntityTypeIfAbsent(group, alias, typ)
 			markKnownEntity(group, alias)
 		}
 	}
@@ -1889,9 +1942,9 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 					return resolved
 				}
 				resolved := norm.CanonicalEndpoint(endpoint)
-				typ := entityTypeByName[endpoint]
+				typ := entityTypeFor(group, endpoint)
 				if typ == "" {
-					typ = entityTypeByName[resolved]
+					typ = entityTypeFor(group, resolved)
 				}
 				if aligned := structure.AlignmentCanonical(typ, endpoint, resolved); aligned != "" {
 					resolved = aligned
@@ -1916,7 +1969,7 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 			if relType == "" {
 				relType = "related"
 			}
-			if droppedNames[from] || droppedNames[to] || droppedNames[fromOld] || droppedNames[toOld] {
+			if isDropped(group, from) || isDropped(group, to) || isDropped(group, fromOld) || isDropped(group, toOld) {
 				continue
 			}
 			known := knownEntities[group]
@@ -1925,7 +1978,7 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 			}
 			oldPredicate := relType
 			relFrom, relTo, relPredicate := norm.NormalizeRelation(
-				from, to, relType, entityTypeByName[from], entityTypeByName[to])
+				from, to, relType, entityTypeFor(group, from), entityTypeFor(group, to))
 			predicateChanged := relFrom != from || relTo != to || relPredicate != relType
 			if predicateChanged {
 				from, to, relType = relFrom, relTo, relPredicate
@@ -1988,7 +2041,7 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		} else if nameCanonical != "" {
 			name = nameCanonical
 		}
-		if name == "" || droppedNames[name] || droppedNames[nameOld] || droppedNames[nameCanonical] {
+		if name == "" || isDropped(group, name) || isDropped(group, nameOld) || isDropped(group, nameCanonical) {
 			continue
 		}
 		typ = norm.PreferredType(name, typ)
