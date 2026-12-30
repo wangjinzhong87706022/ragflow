@@ -501,3 +501,97 @@ func TestProductFromChunkMap_PreservesStructurePayloadFieldsThroughMerge(t *test
 		t.Errorf("relation types = %v, want supplies and owns", relations)
 	}
 }
+
+func TestMergeStructureDataset_UnionsAliasesAndRedirectsRelations(t *testing.T) {
+	c := &Consumer{writer: &fakeWriter{}}
+	products := []kccommon.Product{
+		{Variant: kccommon.VariantStructure, DocID: "d1",
+			Content: `{"name":"桃曲坡水库灌溉中心","type":"organization","description":"中心简介","aliases":["中心","灌溉中心"]}`,
+			Meta:    map[string]any{"kind": "entity", "name": "桃曲坡水库灌溉中心", "entity_type": "organization"}},
+		{Variant: kccommon.VariantStructure, DocID: "d2",
+			Content: `{"name":"陕西省桃曲坡水库灌溉中心","type":"organization","description":"全称简介"}`,
+			Meta:    map[string]any{"kind": "entity", "name": "陕西省桃曲坡水库灌溉中心", "entity_type": "organization"}},
+		{Variant: kccommon.VariantStructure, DocID: "d1",
+			Content: `{"name":"枢纽站","type":"organization","description":"管理机构","aliases":["枢纽管理站"]}`,
+			Meta:    map[string]any{"kind": "entity", "name": "枢纽站", "entity_type": "organization"}},
+		{Variant: kccommon.VariantStructure, DocID: "d1",
+			Content: `{"from":"灌溉中心","to":"枢纽站","type":"manages","description":"负责管理"}`,
+			Meta:    map[string]any{"kind": "relation", "from": "灌溉中心", "to": "枢纽站", "relation_type": "manages"}},
+		{Variant: kccommon.VariantStructure, DocID: "d2",
+			Content: `{"from":"陕西省桃曲坡水库灌溉中心","to":"桃曲坡水库枢纽管理站","type":"manages","description":"负责管理枢纽"}`,
+			Meta:    map[string]any{"kind": "relation", "from": "陕西省桃曲坡水库灌溉中心", "to": "桃曲坡水库枢纽管理站", "relation_type": "manages"}},
+	}
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products, StructureMergeScope{}); err != nil {
+		t.Fatalf("mergeStructureDataset: %v", err)
+	}
+	buckets := c.writer.(*fakeWriter).buckets
+	var center, hub, relation *StructureBucket
+	for i := range buckets {
+		switch {
+		case buckets[i].Type == "relation":
+			relation = &buckets[i]
+		case buckets[i].Name == "陕西省桃曲坡水库灌溉中心":
+			center = &buckets[i]
+		case buckets[i].Name == "桃曲坡水库枢纽管理站":
+			hub = &buckets[i]
+		}
+	}
+	if center == nil || hub == nil || relation == nil {
+		t.Fatalf("expected aligned entity+relation buckets, got %+v", buckets)
+	}
+	if !containsString(center.Aliases, "桃曲坡水库灌溉中心") || !containsString(center.Aliases, "灌溉中心") {
+		t.Fatalf("center aliases not preserved: %v", center.Aliases)
+	}
+	if !containsString(hub.Aliases, "枢纽站") {
+		t.Fatalf("hub aliases not preserved: %v", hub.Aliases)
+	}
+	if relation.FromEntity != "陕西省桃曲坡水库灌溉中心" || relation.ToEntity != "桃曲坡水库枢纽管理站" {
+		t.Fatalf("relation endpoints = %s -> %s", relation.FromEntity, relation.ToEntity)
+	}
+	if len(relation.SourceDocIDs) != 2 {
+		t.Fatalf("relation docs not merged: %v", relation.SourceDocIDs)
+	}
+	if !containsString(relation.OriginalFromEntities, "灌溉中心") || !containsString(relation.OriginalToEntities, "枢纽站") {
+		t.Fatalf("original relation endpoints not recorded: from=%v to=%v", relation.OriginalFromEntities, relation.OriginalToEntities)
+	}
+}
+
+func TestMergeStructureDataset_PersonWhitespaceAndTypoCanonicalization(t *testing.T) {
+	c := &Consumer{writer: &fakeWriter{}}
+	products := []kccommon.Product{
+		{Variant: kccommon.VariantStructure, DocID: "d1", Content: "t1", Meta: map[string]any{"kind": "entity", "name": "田 荣", "entity_type": "person"}},
+		{Variant: kccommon.VariantStructure, DocID: "d2", Content: "t2", Meta: map[string]any{"kind": "entity", "name": "田荣", "entity_type": "person"}},
+		{Variant: kccommon.VariantStructure, DocID: "d1", Content: "y1", Meta: map[string]any{"kind": "entity", "name": "叶绥鹏", "entity_type": "person"}},
+		{Variant: kccommon.VariantStructure, DocID: "d2", Content: "y2", Meta: map[string]any{"kind": "entity", "name": "叶绥鹏", "entity_type": "person"}},
+		{Variant: kccommon.VariantStructure, DocID: "d1", Content: "y3", Meta: map[string]any{"kind": "entity", "name": "绥鹏", "entity_type": "person"}},
+		{Variant: kccommon.VariantStructure, DocID: "d1", Content: "d1", Meta: map[string]any{"kind": "entity", "name": "党焕宁", "entity_type": "person"}},
+		{Variant: kccommon.VariantStructure, DocID: "d2", Content: "d2", Meta: map[string]any{"kind": "entity", "name": "政党焕", "entity_type": "person"}},
+	}
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products, StructureMergeScope{}); err != nil {
+		t.Fatalf("mergeStructureDataset: %v", err)
+	}
+	buckets := c.writer.(*fakeWriter).buckets
+	names := map[string]bool{}
+	for _, b := range buckets {
+		names[b.Name] = true
+	}
+	if len(buckets) != 3 || !names["田荣"] || !names["叶绥鹏"] || !names["党焕宁"] {
+		t.Fatalf("person buckets = %+v, want 田荣/叶绥鹏/党焕宁", buckets)
+	}
+	for _, b := range buckets {
+		switch b.Name {
+		case "田荣":
+			if !containsString(b.OriginalNames, "田 荣") {
+				t.Fatalf("spaced name not recorded as original: %v", b.OriginalNames)
+			}
+		case "叶绥鹏":
+			if !containsString(b.Aliases, "绥鹏") {
+				t.Fatalf("typo alias not retained: %v", b.Aliases)
+			}
+		case "党焕宁":
+			if !containsString(b.Aliases, "政党焕") {
+				t.Fatalf("alignment typo alias not retained: %v", b.Aliases)
+			}
+		}
+	}
+}

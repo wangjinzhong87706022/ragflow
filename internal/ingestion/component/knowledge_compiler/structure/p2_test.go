@@ -134,7 +134,7 @@ func TestP2FilterGraphCandidatesEvidenceAndConfidence(t *testing.T) {
 func TestP2HeadingOrphanRepair(t *testing.T) {
 	deps := common.Deps{Chat: &graphChat{}, Embed: hashEmbedder{dim: 8}, TenantID: "t1"}
 	cfg := CompileConfig{Type: TypeHypergraph, DocID: "d1", TenantID: "t1", Variant: common.VariantStructure}
-	chunks := map[string]string{"c1": "## Ⅳ级响应\n机构职责负责落实。"}
+	chunks := map[string]string{"c1": "## Ⅳ级应急抢险响应\n机构职责由桃曲坡水库枢纽管理站负责落实。"}
 
 	linkedHost := map[string]any{
 		"type": "organization", "name": "桃曲坡水库枢纽管理站",
@@ -274,6 +274,11 @@ func TestP2PromptIncludesAliasesAndAlignment(t *testing.T) {
 	if !strings.Contains(node, "桃曲坡水库枢纽管理站") {
 		t.Errorf("alignment prompt content missing")
 	}
+	for _, rule := range []string{"单个名称不超过 30 字", "person 名称去掉 OCR 插入的空格", "主汛期汛限水位"} {
+		if !strings.Contains(node, rule) {
+			t.Errorf("alignment prompt missing rule %q", rule)
+		}
+	}
 	plain := map[string]any{
 		"kind":         "knowledge_graph",
 		"global_rules": "no alignment table",
@@ -311,6 +316,84 @@ func TestP2CanonicalizeKeepsUngroundedSurfaceForm(t *testing.T) {
 	}
 }
 
+func TestP2ExplicitAlignmentCanonicalUsesRowAndAliases(t *testing.T) {
+	// Explicit row form renames even when the canonical spelling is not in the
+	// cited chunk; the old grounded form is preserved as an alias.
+	payload := map[string]any{
+		"type": "organization", "name": "桃曲坡水库灌溉中心",
+		"description": "中心机关",
+	}
+	canonicalizeEntityPayload(payload, "桃曲坡水库灌溉中心负责防汛。")
+	if payload["name"] != "陕西省桃曲坡水库灌溉中心" {
+		t.Fatalf("explicit row canonical name = %v, want 陕西省桃曲坡水库灌溉中心", payload["name"])
+	}
+	if !containsString(payloadAliases(payload), "桃曲坡水库灌溉中心") {
+		t.Fatalf("old form must be kept as grounded alias: %v", payload["aliases"])
+	}
+
+	payload = map[string]any{
+		"type": "organization", "name": "枢纽站",
+		"description": "管理机构",
+	}
+	canonicalizeEntityPayload(payload, "枢纽站负责日常巡查。")
+	if payload["name"] != "桃曲坡水库枢纽管理站" {
+		t.Fatalf("枢纽站 canonical = %v, want 桃曲坡水库枢纽管理站", payload["name"])
+	}
+
+	// Short name normalized through an LLM alias that names an alignment row.
+	payload = map[string]any{
+		"type": "organization", "name": "中心",
+		"aliases":     []string{"陕西省桃曲坡水库灌溉中心"},
+		"description": "灌溉中心",
+	}
+	canonicalizeEntityPayload(payload, "中心负责防汛。")
+	if payload["name"] != "陕西省桃曲坡水库灌溉中心" {
+		t.Fatalf("alias-driven canonical = %v, want 陕西省桃曲坡水库灌溉中心", payload["name"])
+	}
+	if !containsString(payloadAliases(payload), "中心") {
+		t.Fatalf("short name must be kept as alias: %v", payload["aliases"])
+	}
+
+	// 桃曲坡水库管理站 is an explicit form of the hub station row.
+	if got := resolveAlignmentCanonical("organization", "桃曲坡水库管理站", ""); got != "桃曲坡水库枢纽管理站" {
+		t.Fatalf("桃曲坡水库管理站 canonical = %q, want 桃曲坡水库枢纽管理站", got)
+	}
+}
+
+func TestP2EntityAliasesDropsUngroundedAlias(t *testing.T) {
+	item := map[string]any{
+		"type": "organization", "name": "桃曲坡水库枢纽管理站",
+		"aliases": []string{"枢纽站", "不存在的别名"},
+	}
+	got := entityAliases(item, "枢纽站（桃曲坡水库管理站）负责运行。")
+	if !containsString(got, "枢纽站") {
+		t.Fatalf("grounded alias dropped: %v", got)
+	}
+	if containsString(got, "不存在的别名") {
+		t.Fatalf("ungrounded alias must be dropped: %v", got)
+	}
+}
+
+func TestP2CollapseAlignedEntitiesExplicitCanonical(t *testing.T) {
+	chunks := map[string]string{"c1": "桃曲坡水库灌溉中心和枢纽站共同值守。"}
+	entities := []map[string]any{
+		{"type": "organization", "name": "桃曲坡水库灌溉中心", "description": "中心", "source_chunk_ids": []string{"c1"}},
+		{"type": "organization", "name": "陕西省桃曲坡水库灌溉中心", "description": "中心", "source_chunk_ids": []string{"c1"}},
+		{"type": "organization", "name": "枢纽站", "description": "枢纽", "source_chunk_ids": []string{"c1"}},
+	}
+	collapsed, _ := collapseAlignedEntities(entities, chunks, "name")
+	names := map[string]bool{}
+	for _, item := range collapsed {
+		names[stringOf(item["name"])] = true
+	}
+	if !names["陕西省桃曲坡水库灌溉中心"] || !names["桃曲坡水库枢纽管理站"] {
+		t.Fatalf("explicit canonical names missing after collapse: %v", names)
+	}
+	if names["桃曲坡水库灌溉中心"] || names["枢纽站"] {
+		t.Fatalf("surface forms should have folded into explicit canonical rows: %v", names)
+	}
+}
+
 func TestP2EntityAliasesKeepsGroundedShortAlias(t *testing.T) {
 	item := map[string]any{
 		"type": "organization", "name": "铜川市水务局水防中心",
@@ -322,6 +405,16 @@ func TestP2EntityAliasesKeepsGroundedShortAlias(t *testing.T) {
 	}
 	if dropped := entityAliases(item, "与本市无关的文本。"); containsString(dropped, "水防中") {
 		t.Fatalf("ungrounded short alias must be dropped: %v", dropped)
+	}
+	alignmentItem := map[string]any{
+		"type": "engineering_object", "name": "低放水洞",
+		"aliases": []string{"低洞"},
+	}
+	if dropped := entityAliases(alignmentItem, "与本市无关的文本。"); containsString(dropped, "低洞") {
+		t.Fatalf("ungrounded alignment short alias must be dropped: %v", dropped)
+	}
+	if kept := entityAliases(alignmentItem, "开启低洞泄洪。"); !containsString(kept, "低洞") {
+		t.Fatalf("grounded alignment short alias was dropped: %v", kept)
 	}
 }
 
@@ -340,6 +433,9 @@ func TestP2AnchorEntityCitationsShrinksAndFallsBack(t *testing.T) {
 	got = anchorEntityCitations(unsupported, chunks, "name")
 	if !containsString(got, "c1") || !containsString(got, "c3") {
 		t.Fatalf("fallback inference should find supporting chunks, got %v", got)
+	}
+	if containsString(got, "c2") {
+		t.Fatalf("fallback must discard the unsupported cited chunk, got %v", got)
 	}
 }
 
@@ -384,5 +480,156 @@ func TestP2RelationCitationsTiedToEvidenceChunk(t *testing.T) {
 	cited := rawAliases(relations[0]["source_chunk_ids"])
 	if len(cited) != 1 || cited[0] != "c2" {
 		t.Fatalf("relation citations = %v, want evidence chunk c2", cited)
+	}
+}
+
+func TestP1PrepareGraphItemsCleansNamesAndSuppressesSentences(t *testing.T) {
+	chunks := map[string]string{
+		"c1": "严重情况在1天内上上报中心灌溉科。田 荣负责巡查。库区24小时面雨量大于260mm时启动响应。",
+	}
+	nodes := []map[string]any{
+		{"type": "constraint", "name": "严重情况在1天内上上报中心灌溉科", "description": "严重情况在1天内上上报中心灌溉科", "source_chunk_ids": []string{"c1"}},
+		{"type": "person", "name": "田 荣", "description": "巡查人员", "source_chunk_ids": []string{"c1"}},
+		{"type": "constraint", "name": "库区24小时面雨量大于260mm时启动响应", "description": "启动条件", "source_chunk_ids": []string{"c1"}},
+		{"type": "constraint", "name": "当预报有洪水过程入库时，根据具体情况预泄", "description": "条件", "source_chunk_ids": []string{"c1"}},
+		{"type": "measure", "name": "通知甲、乙、丙、丁、戊、己、庚、辛、壬、癸全部到岗", "description": "列举", "source_chunk_ids": []string{"c1"}},
+		{"type": "constraint", "name": "库区24小时面雨量大于260mm", "description": "条件", "source_chunk_ids": []string{"c1"}},
+	}
+	edges := []map[string]any{
+		{"type": "responsible_for", "source": "田 荣", "target": "严重情况在1天内上上报中心灌溉科"},
+	}
+	prepared, relations := prepareGraphItems(nodes, edges, nil, chunks)
+	names := map[string]bool{}
+	for _, item := range prepared {
+		names[stringOf(item["name"])] = true
+	}
+	if !names["严重情况在1天内上报中心灌溉科"] {
+		t.Errorf("typo name was not cleaned: %v", names)
+	}
+	if !names["田荣"] {
+		t.Errorf("person name space was not removed: %v", names)
+	}
+	for _, dropped := range []string{
+		"库区24小时面雨量大于260mm时启动响应",
+		"当预报有洪水过程入库时，根据具体情况预泄",
+		"通知甲、乙、丙、丁、戊、己、庚、辛、壬、癸全部到岗",
+	} {
+		if names[dropped] {
+			t.Errorf("sentence-sized name should be suppressed: %q", dropped)
+		}
+	}
+	if !names["库区24小时面雨量大于260mm"] {
+		t.Errorf("short grounded constraint must be kept: %v", names)
+	}
+	if len(relations) != 1 {
+		t.Fatalf("renamed relation count = %d, want 1", len(relations))
+	}
+	if relations[0]["source"] != "田荣" || relations[0]["target"] != "严重情况在1天内上报中心灌溉科" {
+		t.Errorf("relation endpoints not renamed: %v", relations[0])
+	}
+}
+
+func TestP1AlignmentAnchorExtraction(t *testing.T) {
+	table := loadAlignmentTable()
+	foundMain, foundSecond := false, false
+	for _, row := range table.rows {
+		if row.entityType == "constraint" && row.canonical == "主汛期汛限水位" {
+			foundMain = len(row.matchAny) == 1 && row.matchAny[0] == "主汛期" && len(row.require) == 1 && row.require[0] == "786.8"
+		}
+		if row.entityType == "constraint" && row.canonical == "次汛期汛限水位" {
+			foundSecond = len(row.matchAny) == 1 && row.matchAny[0] == "次汛期" && len(row.require) == 1 && row.require[0] == "788"
+		}
+	}
+	if !foundMain || !foundSecond {
+		t.Fatalf("flood-limit anchor rows missing: main=%v second=%v", foundMain, foundSecond)
+	}
+	if row := alignmentRowFor("constraint", "主汛期"); row != nil {
+		t.Fatalf("主汛期 must not directly match the flood-limit row: %+v", row)
+	}
+
+	chunks := map[string]string{
+		"c1": "主汛期为7、8、9月份,汛限水位786.8米；次汛期为6、10月份，汛限水位788.0米。",
+		"c2": "红星水库和突发水污染由桃曲坡水库灌溉中心负责。Ⅳ级应急抢险响应启动。",
+	}
+	seed := common.Product{
+		Content: payloadJSON(map[string]any{"type": "organization", "name": "桃曲坡水库灌溉中心", "description": "桃曲坡水库灌溉中心"}),
+		Meta:    map[string]any{"kind": "entity", "name": "桃曲坡水库灌溉中心"},
+	}
+	cfg := CompileConfig{Type: TypeHypergraph, DocID: "d1", TenantID: "t1", Variant: common.VariantStructure}
+	deps := common.Deps{Embed: hashEmbedder{dim: 8}}
+	out, err := anchorAlignmentEntities(context.Background(), deps, cfg, []common.Product{seed}, chunks)
+	if err != nil {
+		t.Fatalf("anchorAlignmentEntities: %v", err)
+	}
+	byName := map[string]map[string]any{}
+	// Inspect only newly added rows (all products after the seed).
+	for _, prod := range out[1:] {
+		if common.MetaString(prod.Meta, "kind") != "entity" {
+			continue
+		}
+		payload := parsePayload(prod.Content)
+		byName[stringOf(payload["name"])] = payload
+	}
+	mainPayload := byName["主汛期汛限水位"]
+	if mainPayload == nil {
+		t.Fatalf("missing anchored 主汛期汛限水位: %v", byName)
+	}
+	if !containsString(rawAliases(mainPayload["aliases"]), "主汛期") {
+		t.Errorf("flood-limit anchored alias = %v, want grounded 主汛期", mainPayload["aliases"])
+	}
+	if desc := stringOf(mainPayload["description"]); !strings.Contains(desc, "786.8") {
+		t.Errorf("flood-limit description not a verbatim snippet: %q", desc)
+	}
+	secondPayload := byName["次汛期汛限水位"]
+	if secondPayload == nil || !containsString(rawAliases(secondPayload["aliases"]), "次汛期") {
+		t.Fatalf("missing anchored 次汛期汛限水位/alias: %v", secondPayload)
+	}
+	if byName["红星水库"] == nil || byName["突发水污染"] == nil {
+		t.Errorf("missing anchored entities 红星水库/突发水污染: %v", byName)
+	}
+	for name, payload := range byName {
+		if stringOf(payload["type"]) == "response_stage" {
+			t.Errorf("response_stage must not be anchored: %s", name)
+		}
+	}
+	// Existing entity must prevent duplicate anchoring.
+	seedFlood := common.Product{
+		Content: payloadJSON(map[string]any{"type": "constraint", "name": "主汛期汛限水位", "description": "主汛期汛限水位786.8米"}),
+		Meta:    map[string]any{"kind": "entity", "name": "主汛期汛限水位"},
+	}
+	out2, err := anchorAlignmentEntities(context.Background(), deps, cfg, []common.Product{seed, seedFlood}, chunks)
+	if err != nil {
+		t.Fatalf("anchorAlignmentEntities second run: %v", err)
+	}
+	count := 0
+	for _, prod := range out2 {
+		payload := parsePayload(prod.Content)
+		if common.MetaString(prod.Meta, "kind") == "entity" && stringOf(payload["name"]) == "主汛期汛限水位" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("covered flood-limit row should not be anchored again, got %d", count)
+	}
+}
+
+func TestP1AlignmentAnchorRequiresFloodLevelNumber(t *testing.T) {
+	chunks := map[string]string{
+		"c1": "主汛期为7、8、9月份，但本块没有水位数值。",
+	}
+	seed := common.Product{
+		Content: payloadJSON(map[string]any{"type": "organization", "name": "桃曲坡水库灌溉中心", "description": "桃曲坡水库灌溉中心"}),
+		Meta:    map[string]any{"kind": "entity", "name": "桃曲坡水库灌溉中心"},
+	}
+	cfg := CompileConfig{Type: TypeHypergraph, DocID: "d1", TenantID: "t1", Variant: common.VariantStructure}
+	out, err := anchorAlignmentEntities(context.Background(), common.Deps{Embed: hashEmbedder{dim: 8}}, cfg, []common.Product{seed}, chunks)
+	if err != nil {
+		t.Fatalf("anchorAlignmentEntities: %v", err)
+	}
+	for _, prod := range out {
+		payload := parsePayload(prod.Content)
+		if stringOf(payload["name"]) == "主汛期汛限水位" {
+			t.Fatalf("flood-limit anchor must require the level number")
+		}
 	}
 }

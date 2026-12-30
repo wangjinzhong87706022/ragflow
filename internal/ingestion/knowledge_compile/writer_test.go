@@ -648,3 +648,72 @@ func TestProductFromChunkMapRejectsDirtyKwd(t *testing.T) {
 		t.Errorf("clean wiki_page row should satisfy VariantWiki query")
 	}
 }
+
+func TestStructurePayloadAliasesAcceptsSingleString(t *testing.T) {
+	got := structurePayloadAliases(map[string]any{"aliases": " 铜川水防中心 "})
+	if len(got) != 1 || got[0] != "铜川水防中心" {
+		t.Fatalf("single string aliases = %v, want [铜川水防中心]", got)
+	}
+	if got := structurePayloadAliases(map[string]any{"aliases": " "}); len(got) != 0 {
+		t.Fatalf("blank string aliases = %v, want empty", got)
+	}
+}
+
+func TestWriteMergedStructureRetiresAliasEndpoints(t *testing.T) {
+	oldEntityID := "dataset_structure_old_entity"
+	oldRelID := "dataset_structure_old_relation"
+	eng := &fakeEngine{engineType: "infinity", searchChunks: []map[string]interface{}{
+		{
+			"id":                       oldEntityID,
+			"compile_kwd":              "hypergraph",
+			"compilation_template_ids": []string{"tpl1"},
+			"scope_kwd":                "dataset",
+			"available_int":            1,
+			"type_kwd":                 "entity",
+			"name_kwd":                 "枢纽站",
+			"entity_type_kwd":          "organization",
+			"content_with_weight":      `{"name":"枢纽站","type":"organization","description":"old hub","aliases":["枢纽管理站"]}`,
+			"source_doc_ids":           []string{"d1"},
+			"source_chunk_ids":         []string{"c1"},
+		},
+		{
+			"id":                       oldRelID,
+			"compile_kwd":              "hypergraph",
+			"compilation_template_ids": []string{"tpl1"},
+			"scope_kwd":                "dataset",
+			"available_int":            1,
+			"type_kwd":                 "relation",
+			"from_entity_kwd":          "灌溉中心",
+			"to_entity_kwd":            "枢纽管理站",
+			"content_with_weight":      `{"from":"灌溉中心","to":"枢纽管理站","type":"manages","description":"old relation"}`,
+			"source_doc_ids":           []string{"d1"},
+			"source_chunk_ids":         []string{"c1"},
+		},
+	}}
+	w := engineWriter{eng: eng}
+	buckets := []StructureBucket{
+		{Name: "陕西省桃曲坡水库灌溉中心", Type: "organization", Description: "center", CompileKwd: "hypergraph", TemplateID: "tpl1", TemplateKind: "knowledge_graph", Aliases: []string{"灌溉中心", "桃曲坡水库灌溉中心"}},
+		{Name: "桃曲坡水库枢纽管理站", Type: "organization", Description: "hub", CompileKwd: "hypergraph", TemplateID: "tpl1", TemplateKind: "knowledge_graph", Aliases: []string{"枢纽站", "枢纽管理站"}},
+		{Name: "陕西省桃曲坡水库灌溉中心 -> 桃曲坡水库枢纽管理站", Type: "relation", FromEntity: "陕西省桃曲坡水库灌溉中心", ToEntity: "桃曲坡水库枢纽管理站", RelationType: "manages", Description: "manages hub", CompileKwd: "hypergraph", TemplateID: "tpl1", TemplateKind: "knowledge_graph"},
+	}
+	if err := w.WriteMergedStructure(context.Background(), "t1", "kb1", buckets, StructureMergeScope{}); err != nil {
+		t.Fatalf("WriteMergedStructure: %v", err)
+	}
+	deleted := firstStringSlice(eng.lastDeleteCond["id"])
+	if !containsString(deleted, oldEntityID) || !containsString(deleted, oldRelID) {
+		t.Fatalf("superseded alias rows were not retired: deleted=%v", deleted)
+	}
+	var newRelation map[string]interface{}
+	for _, row := range eng.insertedChunks {
+		if row["type_kwd"] == "relation" {
+			newRelation = row
+			break
+		}
+	}
+	if newRelation == nil {
+		t.Fatal("canonical relation row not inserted")
+	}
+	if newRelation["from_entity_kwd"] != "陕西省桃曲坡水库灌溉中心" || newRelation["to_entity_kwd"] != "桃曲坡水库枢纽管理站" {
+		t.Fatalf("relation endpoints = %v -> %v", newRelation["from_entity_kwd"], newRelation["to_entity_kwd"])
+	}
+}

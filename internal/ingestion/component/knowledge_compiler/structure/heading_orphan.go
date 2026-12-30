@@ -291,8 +291,10 @@ func headingHostForLine(cleaned, hostType string, candidates []string) string {
 	return ""
 }
 
-// nearestContextHost mirrors _struct_nearest_context_host: exact heading,
-// inferred heading, then sole co-mentioned host of the requested type.
+// nearestContextHost mirrors _struct_nearest_context_host: exact heading or
+// inferred heading on the path above the mention. It intentionally does not
+// fall back to the last heading in the document or a sole co-mentioned host,
+// which manufactured spurious links for unrelated entities.
 func nearestContextHost(name, text, hostType string, candidates, entityNames []string) string {
 	if text == "" || len(candidates) == 0 {
 		return ""
@@ -322,18 +324,7 @@ func nearestContextHost(name, text, hostType string, candidates, entityNames []s
 			break
 		}
 	}
-	if lastHost != "" {
-		return lastHost
-	}
-	var mentioned []string
-	for _, host := range owners {
-		if mentionAny([]string{host}, text, entityNames...) {
-			mentioned = append(mentioned, host)
-		}
-	}
-	if len(mentioned) == 1 {
-		return mentioned[0]
-	}
+	_ = entityNames
 	return ""
 }
 
@@ -418,6 +409,92 @@ func catalogPoolByType(entityType string, catalog []headingCatalogItem) []string
 	return names
 }
 
+func headingOrphanNeedsProximity(relType string) bool {
+	switch strings.ToLower(strings.TrimSpace(relType)) {
+	case "responsible_for", "requires", "acts_on":
+		return true
+	}
+	return false
+}
+
+func headingHostForms(host *headingCatalogItem) []string {
+	if host == nil {
+		return nil
+	}
+	forms := []string{host.name}
+	add := func(value string) {
+		value = strings.TrimSpace(value)
+		if value == "" || containsString(forms, value) {
+			return
+		}
+		forms = append(forms, value)
+	}
+	for _, alias := range rawAliases(host.entity["aliases"]) {
+		add(alias)
+	}
+	entityType := strings.ToLower(strings.TrimSpace(stringOf(host.entity["type"])))
+	if row := alignmentRowFor(entityType, host.name); row != nil {
+		for _, form := range row.forms {
+			add(form)
+		}
+	}
+	return forms
+}
+
+// headingProximityEvidence reports whether name and one of the host forms occur
+// within limit runes of each other in the normalized chunk text. This keeps
+// heading-composition edges from attaching distant entities merely sharing a
+// broad section.
+func headingProximityEvidence(text, name string, hosts []string, limit int) bool {
+	textNorm := []rune(normMention(text))
+	nameNorm := []rune(normMention(name))
+	if len(nameNorm) == 0 || len(textNorm) == 0 {
+		return false
+	}
+	if limit <= 0 {
+		limit = 160
+	}
+	occurrences := func(needle []rune) []int {
+		if len(needle) == 0 || len(needle) > len(textNorm) {
+			return nil
+		}
+		var positions []int
+		for i := 0; i+len(needle) <= len(textNorm); i++ {
+			match := true
+			for j := range needle {
+				if textNorm[i+j] != needle[j] {
+					match = false
+					break
+				}
+			}
+			if match {
+				positions = append(positions, i)
+			}
+		}
+		return positions
+	}
+	namePositions := occurrences(nameNorm)
+	if len(namePositions) == 0 {
+		return false
+	}
+	for _, host := range hosts {
+		hostNorm := []rune(normMention(host))
+		hostPositions := occurrences(hostNorm)
+		for _, np := range namePositions {
+			for _, hp := range hostPositions {
+				distance := np - hp
+				if distance < 0 {
+					distance = -distance
+				}
+				if distance <= limit {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // tryHeadingOrphanEdge mirrors _struct_try_heading_orphan_edge: connect an
 // isolated entity to the business node named by its source heading.
 func tryHeadingOrphanEdge(norm, name string, entity map[string]any, catalog []headingCatalogItem, chunks map[string]string, allow func(string) string) map[string]any {
@@ -487,10 +564,11 @@ func tryHeadingOrphanEdge(norm, name string, entity map[string]any, catalog []he
 		if relType == "" {
 			continue
 		}
-		window := passageWindow(text, []string{name}, []string{host.name}, 800)
-		if window == "" && heading != "" {
-			window = heading + "\n" + name
+		hostForms := headingHostForms(host)
+		if headingOrphanNeedsProximity(relType) && !headingProximityEvidence(text, name, hostForms, 160) {
+			continue
 		}
+		window := passageWindow(text, []string{name}, hostForms, 800)
 		if window == "" {
 			continue
 		}

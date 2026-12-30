@@ -32,6 +32,7 @@ import (
 	"ragflow/internal/engine"
 	enginetypes "ragflow/internal/engine/types"
 	kccommon "ragflow/internal/ingestion/component/knowledge_compiler/common"
+	"ragflow/internal/ingestion/component/knowledge_compiler/structure"
 	"ragflow/internal/service/nav"
 
 	"go.uber.org/zap"
@@ -1735,7 +1736,9 @@ func structureEntityNavLine(payloadJSON string) string {
 // dataset_structure_merger._merge_bucket but is a self-contained from-scratch
 // path (B3: the legacy unified merge never aggregated structure by name).
 func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string, products []kccommon.Product, scope StructureMergeScope) error {
-	products = kccommon.FilterOrphanRelations(products)
+	// Orphan relations are filtered after alias resolution below, so a relation
+	// whose endpoint is grounded through a payload alias/alignment row is not
+	// dropped before it can be mapped to the canonical entity.
 	common.Info("knowledge_compile: mergeStructureDataset entry",
 		zap.String("kb_id", kb),
 		zap.Int("products", len(products)))
@@ -1766,11 +1769,39 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		norms[templateID] = cfg
 		return cfg
 	}
+
+	// Build the entity alias union before bucketing: payload aliases, explicit
+	// alignment rows, and person spelling variants collapse into one canonical
+	// entity per (template, compile kind). Relation endpoints resolve through
+	// the same map so a renamed entity can never leave dangling dataset edges.
+	resolver := buildStructureAliasResolver(products, normalizationFor)
+	productGroup := func(p kccommon.Product) (structureAliasGroup, string) {
+		ckwd := enginetypes.CanonicalCompilationKind(kccommon.FirstNonEmpty(p.Kind, kccommon.MetaString(p.Meta, "compile_kwd")))
+		if ckwd == "" {
+			ckwd = compileKwdForVariant(p.Variant)
+		}
+		template := structureTemplateIdentity(p.TemplateID, p.Kind)
+		return structureAliasGroup{template: template, ckwd: ckwd}, ckwd
+	}
+
 	// Pre-index entity types and drop compound action entities before bucketing
 	// relations. Their names violate the template's atomic-action rule, and
 	// their edges would otherwise survive as weak/inverted relationships.
 	entityTypeByName := map[string]string{}
 	droppedNames := map[string]bool{}
+	knownEntities := map[structureAliasGroup]map[string]bool{}
+	markKnownEntity := func(group structureAliasGroup, name string) {
+		key := normalizedStructureEntityName(name)
+		if key == "" {
+			return
+		}
+		table := knownEntities[group]
+		if table == nil {
+			table = map[string]bool{}
+			knownEntities[group] = table
+		}
+		table[key] = true
+	}
 	for _, p := range products {
 		if p.Variant != kccommon.VariantStructure && p.Variant != kccommon.VariantMindmap {
 			continue
@@ -1778,8 +1809,21 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		if kccommon.MetaString(p.Meta, "kind") == "relation" || kccommon.MetaString(p.Meta, "from") != "" {
 			continue
 		}
+		var payload map[string]any
+		_ = json.Unmarshal([]byte(p.Content), &payload)
+		rawName := strings.TrimSpace(kccommon.MetaString(p.Meta, "name"))
+		if rawName == "" {
+			rawName = strings.TrimSpace(kccommon.MetaString(payload, "name"))
+		}
+		if rawName == "" {
+			continue
+		}
 		norm := normalizationFor(p.TemplateID)
-		name := norm.CanonicalEntityName(kccommon.MetaString(p.Meta, "name"))
+		group, _ := productGroup(p)
+		name := norm.CanonicalEntityName(rawName)
+		if resolved := resolver.canonicalName(group, rawName); resolved != "" {
+			name = resolved
+		}
 		if name == "" {
 			continue
 		}
@@ -1787,12 +1831,28 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		if typ == "" {
 			typ = kccommon.MetaString(p.Meta, "type")
 		}
+		if typ == "" {
+			typ = kccommon.MetaString(payload, "type")
+		}
 		typ = norm.PreferredType(name, typ)
 		if norm.IsCompoundAction(name, typ) {
 			droppedNames[name] = true
+			droppedNames[norm.CanonicalEntityName(rawName)] = true
+			droppedNames[rawName] = true
 			continue
 		}
 		entityTypeByName[name] = typ
+		if _, ok := entityTypeByName[rawName]; !ok {
+			entityTypeByName[rawName] = typ
+		}
+		markKnownEntity(group, name)
+		markKnownEntity(group, rawName)
+		for _, alias := range resolver.aliases(group, name) {
+			if _, ok := entityTypeByName[alias]; !ok {
+				entityTypeByName[alias] = typ
+			}
+			markKnownEntity(group, alias)
+		}
 	}
 	// The authoritative (dataset_structure_merger._do_build) merges EVERY
 	// structure-kind doc row unconditionally — dataset scope is driven by the
@@ -1805,30 +1865,44 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		}
 		// Dataset rows retain the producing compilation kind. Extraction shape
 		// is separate metadata and does not determine the stored kind.
-		ckwd := enginetypes.CanonicalCompilationKind(kccommon.FirstNonEmpty(p.Kind, kccommon.MetaString(p.Meta, "compile_kwd")))
-		if ckwd == "" {
-			ckwd = compileKwdForVariant(p.Variant)
-		}
+		group, ckwd := productGroup(p)
+		template := group.template
 		kind := kccommon.MetaString(p.Meta, "kind")
-		template := structureTemplateIdentity(p.TemplateID, p.Kind)
 		norm := normalizationFor(p.TemplateID)
 		from := kccommon.MetaString(p.Meta, "from")
 		to := kccommon.MetaString(p.Meta, "to")
-		fromOld, toOld := from, to
+		var payload map[string]any
+		_ = json.Unmarshal([]byte(p.Content), &payload)
 		if kind == "relation" || (from != "" && to != "") {
 			// Grounded relations enter the merged graph with their confidence
 			// preserved; retrieval and the canvas decide how to filter or dim
 			// them instead of the merge silently dropping every edge.
 			from = strings.TrimSpace(from)
 			to = strings.TrimSpace(to)
-			fromCanonical := norm.CanonicalEndpoint(from)
-			toCanonical := norm.CanonicalEndpoint(to)
-			if fromCanonical != from {
-				from = fromCanonical
+			fromOld, toOld := from, to
+			resolveEndpoint := func(endpoint string) string {
+				endpoint = strings.TrimSpace(endpoint)
+				if endpoint == "" {
+					return ""
+				}
+				if resolved := resolver.canonicalName(group, endpoint); resolved != "" {
+					return resolved
+				}
+				resolved := norm.CanonicalEndpoint(endpoint)
+				typ := entityTypeByName[endpoint]
+				if typ == "" {
+					typ = entityTypeByName[resolved]
+				}
+				if aligned := structure.AlignmentCanonical(typ, endpoint, resolved); aligned != "" {
+					resolved = aligned
+				}
+				if structureIsPersonType(typ) {
+					resolved = structureCompactName(resolved)
+				}
+				return resolved
 			}
-			if toCanonical != to {
-				to = toCanonical
-			}
+			from = resolveEndpoint(from)
+			to = resolveEndpoint(to)
 			// Skip a relation with an incomplete endpoint pair: writing a bucket
 			// like "A -> " would let multiple malformed relations collapse into
 			// the same dataset row.
@@ -1842,7 +1916,11 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 			if relType == "" {
 				relType = "related"
 			}
-			if droppedNames[from] || droppedNames[to] {
+			if droppedNames[from] || droppedNames[to] || droppedNames[fromOld] || droppedNames[toOld] {
+				continue
+			}
+			known := knownEntities[group]
+			if known == nil || !known[normalizedStructureEntityName(from)] || !known[normalizedStructureEntityName(to)] {
 				continue
 			}
 			oldPredicate := relType
@@ -1861,34 +1939,56 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 			if predicateChanged {
 				b.OriginalRelationTypes = common.AppendUnique(b.OriginalRelationTypes, []string{oldPredicate})
 			}
-			if fromOld != from {
+			if fromOld != "" && fromOld != from {
+				b.OriginalFromEntities = common.AppendUnique(b.OriginalFromEntities, []string{fromOld})
 				b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{fromOld})
 			}
-			if toOld != to {
+			if toOld != "" && toOld != to {
+				b.OriginalToEntities = common.AppendUnique(b.OriginalToEntities, []string{toOld})
 				b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{toOld})
 			}
-			var payload map[string]any
-			_ = json.Unmarshal([]byte(p.Content), &payload)
-			for _, key := range []string{"normalized_from_entity", "normalized_to_entity"} {
-				if old := kccommon.MetaString(payload, key); old != "" {
-					b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{old})
-				}
+			if payloadFrom := kccommon.MetaString(payload, "from"); payloadFrom != "" && payloadFrom != from {
+				b.OriginalFromEntities = common.AppendUnique(b.OriginalFromEntities, []string{payloadFrom})
+				b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{payloadFrom})
+			}
+			if payloadTo := kccommon.MetaString(payload, "to"); payloadTo != "" && payloadTo != to {
+				b.OriginalToEntities = common.AppendUnique(b.OriginalToEntities, []string{payloadTo})
+				b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{payloadTo})
+			}
+			if old := kccommon.MetaString(payload, "normalized_from_entity"); old != "" {
+				b.OriginalFromEntities = common.AppendUnique(b.OriginalFromEntities, []string{old})
+				b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{old})
+			}
+			if old := kccommon.MetaString(payload, "normalized_to_entity"); old != "" {
+				b.OriginalToEntities = common.AppendUnique(b.OriginalToEntities, []string{old})
+				b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{old})
 			}
 			appendBucket(b, p)
 			continue
 		}
 		// entity bucket
-		name := kccommon.MetaString(p.Meta, "name")
+		name := strings.TrimSpace(kccommon.MetaString(p.Meta, "name"))
+		if name == "" {
+			name = strings.TrimSpace(kccommon.MetaString(payload, "name"))
+		}
 		typ := kccommon.MetaString(p.Meta, "entity_type")
 		if typ == "" {
 			typ = kccommon.MetaString(p.Meta, "type")
+		}
+		if typ == "" {
+			typ = kccommon.MetaString(payload, "type")
 		}
 		if name == "" {
 			continue
 		}
 		nameOld := name
-		name = norm.CanonicalEntityName(name)
-		if name == "" || droppedNames[name] {
+		nameCanonical := norm.CanonicalEntityName(name)
+		if resolved := resolver.canonicalName(group, name); resolved != "" {
+			name = resolved
+		} else if nameCanonical != "" {
+			name = nameCanonical
+		}
+		if name == "" || droppedNames[name] || droppedNames[nameOld] || droppedNames[nameCanonical] {
 			continue
 		}
 		typ = norm.PreferredType(name, typ)
@@ -1901,14 +2001,25 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 			b.Type = preferredStructureEntityType(b.Type, typ)
 			b.Type = norm.PreferredType(name, b.Type)
 		}
-		if nameOld != name {
-			b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{nameOld})
-			b.Aliases = common.AppendUnique(b.Aliases, []string{nameOld})
-		}
-		var payload map[string]any
-		_ = json.Unmarshal([]byte(p.Content), &payload)
-		if old := kccommon.MetaString(payload, "normalized_from"); old != "" {
+		recordOld := func(old string) {
+			old = strings.TrimSpace(old)
+			if old == "" || old == name {
+				return
+			}
 			b.OriginalNames = common.AppendUnique(b.OriginalNames, []string{old})
+			if normalizedStructureEntityName(structureCompactName(old)) != normalizedStructureEntityName(structureCompactName(name)) {
+				b.Aliases = common.AppendUnique(b.Aliases, []string{old})
+			}
+		}
+		for _, alias := range resolver.aliases(group, name) {
+			recordOld(alias)
+		}
+		recordOld(nameOld)
+		if nameCanonical != "" {
+			recordOld(nameCanonical)
+		}
+		if old := kccommon.MetaString(payload, "normalized_from"); old != "" {
+			recordOld(old)
 		}
 		appendBucket(b, p)
 	}
@@ -1919,6 +2030,11 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		}
 		for _, alias := range append(append([]string{}, entity.Aliases...), entity.OriginalNames...) {
 			if name := normalizedStructureEntityName(alias); name != "" {
+				if _, ok := entityNameByAlias[name]; !ok {
+					entityNameByAlias[name] = entity.Name
+				}
+			}
+			if name := normalizedStructureEntityName(structureCompactName(alias)); name != "" {
 				if _, ok := entityNameByAlias[name]; !ok {
 					entityNameByAlias[name] = entity.Name
 				}

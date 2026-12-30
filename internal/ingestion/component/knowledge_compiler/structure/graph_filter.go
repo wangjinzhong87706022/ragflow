@@ -714,6 +714,9 @@ func anchorEntityCitations(item map[string]any, chunkTexts map[string]string, na
 		if len(supported) > 0 {
 			return supported
 		}
+		// None of the model-cited chunks support the entity: discard them all
+		// instead of appending inferred chunks to the unsupported set.
+		cited = nil
 	}
 	for _, chunkID := range inferEntityCitedChunks(item, chunkTexts, nameField) {
 		if !containsString(cited, chunkID) {
@@ -748,8 +751,89 @@ func entityCitationNeedles(item map[string]any, nameField string) []string {
 	return needles
 }
 
-// prepareGraphItems mirrors _struct_prepare_graph_items: retype duty stations
-// and split merged flood-limit / semicolon startup-condition constraints.
+func assignGraphName(item map[string]any, nameField, name string) {
+	if item == nil {
+		return
+	}
+	item[nameField] = name
+	item["name"] = name
+}
+
+// cleanGraphEntityName fixes deterministic OCR/extraction artifacts in entity
+// names. Person names drop OCR-inserted spaces so the same name extracted from
+// different chunks (e.g. "田 荣" vs "田荣") canonicalizes to one entity.
+func cleanGraphEntityName(name, entityType string) string {
+	text := strings.TrimSpace(name)
+	if text == "" {
+		return text
+	}
+	if strings.ToLower(strings.TrimSpace(entityType)) == "person" {
+		var b strings.Builder
+		b.Grow(len(text))
+		for _, r := range text {
+			if unicode.IsSpace(r) {
+				continue
+			}
+			b.WriteRune(r)
+		}
+		text = b.String()
+	}
+	text = strings.ReplaceAll(text, "上上报", "上报")
+	return strings.TrimSpace(text)
+}
+
+// shouldSuppressGraphEntityName rejects constraint/measure names that are
+// whole sentences, conditional clauses, or long comma/enumeration listings.
+// The source wording still lives in the entity description; keeping it out of
+// the name prevents duplicate sentence-sized entities.
+func shouldSuppressGraphEntityName(entityType, name string) bool {
+	entityType = strings.ToLower(strings.TrimSpace(entityType))
+	if entityType != "constraint" && entityType != "measure" {
+		return false
+	}
+	text := strings.TrimSpace(name)
+	if text == "" {
+		return false
+	}
+	if utf8.RuneCountInString(text) > 30 {
+		return true
+	}
+	if strings.ContainsAny(text, "。；;\n") {
+		return true
+	}
+	if strings.HasSuffix(text, "、") || strings.HasSuffix(text, "，") || strings.HasSuffix(text, ",") {
+		return true
+	}
+	if strings.Contains(text, "时") {
+		if strings.HasPrefix(text, "当") || strings.HasPrefix(text, "若") || strings.HasPrefix(text, "如果") {
+			return true
+		}
+		for _, tail := range []string{"时启动", "时立即", "时应", "时由", "时采取", "时将", "时通知", "时组织", "时进行"} {
+			if strings.Contains(text, tail) {
+				return true
+			}
+		}
+	}
+	if strings.Count(text, "、") >= 2 && utf8.RuneCountInString(text) >= 18 {
+		return true
+	}
+	return false
+}
+
+func addGraphRename(rename map[string][]string, from string, to []string) {
+	from = strings.TrimSpace(from)
+	if from == "" || len(to) == 0 {
+		return
+	}
+	if len(to) == 1 && strings.TrimSpace(to[0]) == from {
+		return
+	}
+	rename[from] = to
+}
+
+// prepareGraphItems mirrors _struct_prepare_graph_items: retype duty stations,
+// clean deterministic name noise, suppress sentence-sized constraint/measure
+// names, and split merged flood-limit / semicolon startup-condition constraints.
 func prepareGraphItems(items, relations []map[string]any, parserConfig map[string]any, chunkTexts map[string]string) ([]map[string]any, []map[string]any) {
 	entityCodes := allowedTypeCodes(parserConfig, "entity")
 	nameField := EntityIDField(parserConfig)
@@ -768,21 +852,47 @@ func prepareGraphItems(items, relations []map[string]any, parserConfig map[strin
 			continue
 		}
 		clone := clonePayload(item)
-		name := strings.TrimSpace(scalarString(clone[nameField]))
+		originalName := strings.TrimSpace(scalarString(clone[nameField]))
+		name := originalName
 		current := strings.ToLower(strings.TrimSpace(scalarString(clone["type"])))
 		if isDutyStationName(name) && current == "engineering_object" && (len(entityCodes) == 0 || entityCodes["organization"]) {
 			clone["type"] = "organization"
+			current = "organization"
 		} else if isProjectWork(name) && current == "organization" && (len(entityCodes) == 0 || entityCodes["engineering_object"]) {
 			clone["type"] = "engineering_object"
+			current = "engineering_object"
+		}
+		if cleaned := cleanGraphEntityName(name, current); cleaned != name {
+			assignGraphName(clone, nameField, cleaned)
+			name = cleaned
 		}
 		pieces := splitMergedFloodLimit(clone, batchText, nameField, chunkTexts)
 		if len(pieces) == 0 {
 			pieces = splitSemicolonConstraints(clone, batchText, nameField, chunkTexts)
 		}
 		if len(pieces) == 0 {
+			if shouldSuppressGraphEntityName(current, name) {
+				continue
+			}
+			if name != originalName {
+				addGraphRename(rename, originalName, []string{name})
+			}
 			prepared = append(prepared, clone)
 			continue
 		}
+		keptPieces := make([]map[string]any, 0, len(pieces))
+		for _, piece := range pieces {
+			pieceType := strings.ToLower(strings.TrimSpace(scalarString(piece["type"])))
+			pieceName := strings.TrimSpace(scalarString(piece[nameField]))
+			if pieceName == "" || shouldSuppressGraphEntityName(pieceType, pieceName) {
+				continue
+			}
+			keptPieces = append(keptPieces, piece)
+		}
+		if len(keptPieces) == 0 {
+			continue
+		}
+		pieces = keptPieces
 		newNorms := make([]string, 0, len(pieces))
 		for _, piece := range pieces {
 			newNorms = append(newNorms, normMention(scalarString(piece[nameField])))
@@ -796,6 +906,12 @@ func prepareGraphItems(items, relations []map[string]any, parserConfig map[strin
 			}
 		}
 		if conflict {
+			if shouldSuppressGraphEntityName(current, name) {
+				continue
+			}
+			if name != originalName {
+				addGraphRename(rename, originalName, []string{name})
+			}
 			prepared = append(prepared, clone)
 			continue
 		}
@@ -803,8 +919,14 @@ func prepareGraphItems(items, relations []map[string]any, parserConfig map[strin
 		for _, piece := range pieces {
 			renamed = append(renamed, strings.TrimSpace(scalarString(piece[nameField])))
 		}
-		rename[name] = renamed
-		delete(taken, nameNorm)
+		addGraphRename(rename, originalName, renamed)
+		if name != originalName {
+			addGraphRename(rename, name, renamed)
+		}
+		delete(taken, normMention(originalName))
+		if nameNorm != normMention(originalName) {
+			delete(taken, nameNorm)
+		}
 		for _, n := range newNorms {
 			taken[n] = true
 		}

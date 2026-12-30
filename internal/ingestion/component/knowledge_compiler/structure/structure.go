@@ -335,6 +335,10 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	prods := common.FilterOrphanRelations(filterSelfLoopRelations(deduper.Rows()))
 	if compileType == TypeHypergraph {
 		var err error
+		prods, err = anchorAlignmentEntities(ctx, deps, cfg, prods, allChunkTexts)
+		if err != nil {
+			return common.Outputs{}, err
+		}
 		prods, err = repairHeadingOrphanRelations(ctx, deps, cfg, prods, allChunkTexts)
 		if err != nil {
 			return common.Outputs{}, err

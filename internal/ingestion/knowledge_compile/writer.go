@@ -126,6 +126,11 @@ type StructureBucket struct {
 	// The dataset merger uses them to retire stale rows whose identity changed
 	// after canonicalization (otherwise those rows would survive forever).
 	OriginalNames []string
+	// OriginalFromEntities / OriginalToEntities carry every pre-canonical
+	// endpoint spelling seen for a relation bucket, so a stored row using an
+	// older endpoint alias can be matched and retired deterministically.
+	OriginalFromEntities []string
+	OriginalToEntities   []string
 	// OriginalRelationTypes records predicates replaced at merge time so the
 	// superseded dataset rows can be retired (identity includes the predicate).
 	OriginalRelationTypes []string
@@ -736,33 +741,111 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, tenant, kb string, buckets []StructureBucket, scope StructureMergeScope) ([]StructureBucket, []string, error) {
 	newIndex := make(map[string]int, len(buckets))
 	aliasIndex := make(map[string]int)
+	// Endpoint alias maps are keyed by (template, compile kind), matching the
+	// bucket identity group. They let old dataset rows whose endpoints still
+	// carry a pre-canonical alias retire into the canonical relation bucket.
+	endpointAliases := map[structureAliasGroup]map[string]string{}
+	endpointForms := map[structureAliasGroup]map[string][]string{}
+	structureBucketGroup := func(bucket StructureBucket) structureAliasGroup {
+		return structureAliasGroup{
+			template: structureTemplateIdentity(bucket.TemplateID, bucket.TemplateKind),
+			ckwd:     structureCompileKind(bucket.CompileKwd),
+		}
+	}
+	registerEndpointForm := func(group structureAliasGroup, canonical string, form string) {
+		canonical = strings.TrimSpace(canonical)
+		form = strings.TrimSpace(form)
+		if canonical == "" || form == "" {
+			return
+		}
+		table := endpointAliases[group]
+		if table == nil {
+			table = map[string]string{}
+			endpointAliases[group] = table
+		}
+		canonicalKey := normalizedStructureEntityName(canonical)
+		forms := endpointForms[group]
+		if forms == nil {
+			forms = map[string][]string{}
+			endpointForms[group] = forms
+		}
+		forms[canonicalKey] = common.AppendUnique(forms[canonicalKey], []string{form})
+		for _, key := range structureAliasLookupKeys(form) {
+			if existing, ok := table[key]; ok && existing != canonical {
+				continue
+			}
+			table[key] = canonical
+		}
+	}
+	for i := range buckets {
+		bucket := buckets[i]
+		if !structureBucketWritable(bucket) || bucket.FromEntity != "" || bucket.ToEntity != "" {
+			continue
+		}
+		group := structureBucketGroup(bucket)
+		registerEndpointForm(group, bucket.Name, bucket.Name)
+		for _, alias := range append(append([]string{}, bucket.Aliases...), bucket.OriginalNames...) {
+			registerEndpointForm(group, bucket.Name, alias)
+		}
+	}
+	resolveEndpointAlias := func(group structureAliasGroup, name string) string {
+		table := endpointAliases[group]
+		if table == nil {
+			return name
+		}
+		for _, key := range structureAliasLookupKeys(name) {
+			if canonical := table[key]; canonical != "" {
+				return canonical
+			}
+		}
+		return name
+	}
+
 	for i := range buckets {
 		if !structureBucketWritable(buckets[i]) {
 			continue
 		}
 		newIndex[structureBucketIdentity(buckets[i])] = i
-		for _, oldType := range buckets[i].OriginalRelationTypes {
-			probe := buckets[i]
-			probe.RelationType = oldType
-			aliasIndex[structureBucketIdentity(probe)] = i
-			probe.FromEntity, probe.ToEntity = probe.ToEntity, probe.FromEntity
-			aliasIndex[structureBucketIdentity(probe)] = i
+		isRelation := buckets[i].FromEntity != "" || buckets[i].ToEntity != ""
+		if isRelation {
+			group := structureBucketGroup(buckets[i])
+			fromForms := common.AppendUnique([]string{buckets[i].FromEntity}, buckets[i].OriginalFromEntities)
+			fromForms = common.AppendUnique(fromForms, endpointForms[group][normalizedStructureEntityName(buckets[i].FromEntity)])
+			toForms := common.AppendUnique([]string{buckets[i].ToEntity}, buckets[i].OriginalToEntities)
+			toForms = common.AppendUnique(toForms, endpointForms[group][normalizedStructureEntityName(buckets[i].ToEntity)])
+			types := common.AppendUnique([]string{structureRelationType(buckets[i].RelationType)}, buckets[i].OriginalRelationTypes)
+			for ti, relType := range types {
+				for _, fromForm := range fromForms {
+					for _, toForm := range toForms {
+						probe := buckets[i]
+						probe.RelationType = relType
+						probe.FromEntity = fromForm
+						probe.ToEntity = toForm
+						aliasIndex[structureBucketIdentity(probe)] = i
+					}
+				}
+				if ti > 0 {
+					for _, fromForm := range fromForms {
+						for _, toForm := range toForms {
+							probe := buckets[i]
+							probe.RelationType = relType
+							probe.FromEntity = toForm
+							probe.ToEntity = fromForm
+							aliasIndex[structureBucketIdentity(probe)] = i
+						}
+					}
+				}
+			}
+			continue
 		}
 		for _, old := range buckets[i].OriginalNames {
-			if buckets[i].FromEntity != "" || buckets[i].ToEntity != "" {
-				aliasIndex[structureBucketIdentityWith(buckets[i], "", old, buckets[i].ToEntity)] = i
-				aliasIndex[structureBucketIdentityWith(buckets[i], "", buckets[i].FromEntity, old)] = i
-			} else {
-				aliasIndex[structureBucketIdentityWith(buckets[i], old, "", "")] = i
-			}
+			aliasIndex[structureBucketIdentityWith(buckets[i], old, "", "")] = i
 		}
-		if buckets[i].FromEntity == "" && buckets[i].ToEntity == "" {
-			for _, alias := range buckets[i].Aliases {
-				if strings.TrimSpace(alias) == "" {
-					continue
-				}
-				aliasIndex[structureBucketIdentityWith(buckets[i], alias, "", "")] = i
+		for _, alias := range buckets[i].Aliases {
+			if strings.TrimSpace(alias) == "" {
+				continue
 			}
+			aliasIndex[structureBucketIdentityWith(buckets[i], alias, "", "")] = i
 		}
 	}
 	if len(newIndex) == 0 && len(scope.AffectedDocs) == 0 {
@@ -807,8 +890,37 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 				existingByIdentity[identity] = append(existingByIdentity[identity], row)
 				continue
 			}
-			if idx, ok := aliasIndex[identity]; ok {
-				bucket := &buckets[idx]
+			targetIdx, matchedAlias := aliasIndex[identity]
+			if !matchedAlias && strings.EqualFold(structureRowType(row), "relation") {
+				rowPayload := structureRowPayload(row)
+				from := structureString(row["from_entity_kwd"])
+				if from == "" {
+					from = structureString(rowPayload["from"])
+				}
+				to := structureString(row["to_entity_kwd"])
+				if to == "" {
+					to = structureString(rowPayload["to"])
+				}
+				group := structureAliasGroup{
+					template: structureTemplateIdentity(firstStructureTemplateID(row), types.CompilationKind(row)),
+					ckwd:     structureCompileKind(types.CompilationKind(row)),
+				}
+				canonicalFrom := resolveEndpointAlias(group, from)
+				canonicalTo := resolveEndpointAlias(group, to)
+				if canonicalFrom != from || canonicalTo != to {
+					probe := structureBucketFromRow(row)
+					probe.FromEntity = canonicalFrom
+					probe.ToEntity = canonicalTo
+					probe.Name = canonicalFrom + " -> " + canonicalTo
+					if idx, ok := newIndex[structureBucketIdentity(probe)]; ok {
+						targetIdx, matchedAlias = idx, true
+					} else if idx, ok := aliasIndex[structureBucketIdentity(probe)]; ok {
+						targetIdx, matchedAlias = idx, true
+					}
+				}
+			}
+			if matchedAlias {
+				bucket := &buckets[targetIdx]
 				if !structureBucketWritable(*bucket) {
 					continue
 				}
@@ -825,6 +937,13 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 					}
 					bucket.Aliases = common.AppendUnique(bucket.Aliases, structurePayloadAliases(rowPayload))
 				}
+				if desc := structureRowDescription(row); desc != "" && !containsDescriptionSegment([]string{bucket.Description}, desc) {
+					if bucket.Description != "" {
+						bucket.Description += "\n"
+					}
+					bucket.Description += desc
+				}
+				bucket.Confidence = strongerStructureConfidence(bucket.Confidence, structureRowConfidence(row))
 				mergeStructureCreateTime(bucket, row)
 				mergeMentionCounts(bucket, structureRowPayload(row))
 				if id := structureString(row["id"]); id != "" {
@@ -1230,7 +1349,10 @@ func recomputeStructureRow(primary map[string]interface{}, newBucket *StructureB
 	result.SourceChunkIDs = chunks
 
 	if !isRelation {
-		aliases := common.AppendUnique([]string{}, existingAliases)
+		aliases := []string{}
+		if len(missingSet) > 0 {
+			aliases = common.AppendUnique(aliases, existingAliases)
+		}
 		for _, pc := range present {
 			aliases = common.AppendUnique(aliases, pc.c.aliases)
 		}
@@ -1238,9 +1360,11 @@ func recomputeStructureRow(primary map[string]interface{}, newBucket *StructureB
 			aliases = common.AppendUnique(aliases, newBucket.Aliases)
 		}
 		nameNorm := normalizedStructureEntityName(result.Name)
+		nameCompact := normalizedStructureEntityName(structureCompactName(result.Name))
 		filtered := make([]string, 0, len(aliases))
 		for _, alias := range aliases {
-			if normalizedStructureEntityName(alias) == nameNorm {
+			if normalizedStructureEntityName(alias) == nameNorm ||
+				normalizedStructureEntityName(structureCompactName(alias)) == nameCompact {
 				continue
 			}
 			filtered = append(filtered, alias)
@@ -1518,11 +1642,15 @@ func structureBucketIdentityWith(bucket StructureBucket, name, from, to string) 
 	return "entity\x00" + template + "\x00" + compileKwd + "\x00" + normalizedStructureEntityName(name)
 }
 
-func structureRowIdentity(row map[string]interface{}) string {
-	templateID := ""
+func firstStructureTemplateID(row map[string]interface{}) string {
 	if ids := firstStringSlice(row["compilation_template_ids"]); len(ids) > 0 {
-		templateID = ids[0]
+		return ids[0]
 	}
+	return ""
+}
+
+func structureRowIdentity(row map[string]interface{}) string {
+	templateID := firstStructureTemplateID(row)
 	template := structureTemplateIdentity(templateID, types.CompilationKind(row))
 	compileKwd := structureCompileKind(types.CompilationKind(row))
 	payload := structureRowPayload(row)
@@ -2114,7 +2242,14 @@ func structurePayloadAliases(payload map[string]any) []string {
 	if payload == nil {
 		return nil
 	}
-	raw := firstStringSlice(payload["aliases"])
+	var raw []string
+	if s, ok := payload["aliases"].(string); ok {
+		if s = strings.TrimSpace(s); s != "" {
+			raw = []string{s}
+		}
+	} else {
+		raw = firstStringSlice(payload["aliases"])
+	}
 	if len(raw) == 0 {
 		return nil
 	}
