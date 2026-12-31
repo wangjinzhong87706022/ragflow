@@ -155,8 +155,21 @@ func renderTypeFields(fields []any, lang, kind string, extraFields []any) (strin
 	// model actually emits them, and described so it knows their shape.
 	var extraSkel []string
 	for _, raw := range extraFields {
-		ef, ok := raw.(map[string]any)
-		if !ok {
+		var ef map[string]any
+		switch v := raw.(type) {
+		case map[string]any:
+			ef = v
+		case string:
+			name := strings.TrimSpace(v)
+			if name == "" {
+				continue
+			}
+			ef = map[string]any{"name": name}
+			if name == "evidence" {
+				ef["type"] = "list"
+				ef["shape"] = "[{quote,chunk_id}]"
+			}
+		default:
 			continue
 		}
 		name, _ := ef["name"].(string)
@@ -180,7 +193,11 @@ func renderTypeFields(fields []any, lang, kind string, extraFields []any) (strin
 			lines = append(lines, header)
 		}
 
-		if shape := common.Localize(common.Get(ef, "shape"), lang); shape != "" {
+		shape := common.Localize(common.Get(ef, "shape"), lang)
+		if shape == "" && name == "evidence" {
+			shape = "[{quote,chunk_id}]"
+		}
+		if shape != "" {
 			extraSkel = append(extraSkel, fmt.Sprintf("%q: %s", name, shape))
 			continue
 		}
@@ -509,6 +526,12 @@ func configOutputFields(cfg map[string]any) []any {
 	case []any:
 		return v
 	case []map[string]any:
+		out := make([]any, 0, len(v))
+		for _, f := range v {
+			out = append(out, f)
+		}
+		return out
+	case []string:
 		out := make([]any, 0, len(v))
 		for _, f := range v {
 			out = append(out, f)

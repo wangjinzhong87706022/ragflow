@@ -491,9 +491,11 @@ func TestWriteMergedStructureKeepsMissingOtherDocSourceAndOldDescription(t *test
 
 func TestWriteMergedStructureRetractsGroundedRelation(t *testing.T) {
 	kb := "kb1"
+	entityA := datasetEntityRow(t, kb, "tpl1", "A", "component", "A desc", "graph", "knowledge_graph", []string{"docA"}, []string{"cA"}, map[string]int{"docA": 1})
+	entityB := datasetEntityRow(t, kb, "tpl1", "B", "component", "B desc", "graph", "knowledge_graph", []string{"docA"}, []string{"cA"}, map[string]int{"docA": 1})
 	existing := datasetRelationRow(t, kb, "tpl1", "A", "B", "part_of", "A rel\nB rel", "graph", "knowledge_graph", []string{"docA", "docB"}, []string{"cA", "cB"}, "")
 	otherDoc := docRelationRow(t, "docA", kb, "tpl1", "A", "B", "part_of", "A rel", "graph", "knowledge_graph", []string{"cA"}, "verified")
-	eng := newIncrementalStructureEngine(existing, otherDoc)
+	eng := newIncrementalStructureEngine(entityA, entityB, existing, otherDoc)
 	w := engineWriter{eng: eng}
 
 	// docB was recompiled and only leaves a grounded edge, so the consumer
@@ -519,9 +521,11 @@ func TestWriteMergedStructureRetractsGroundedRelation(t *testing.T) {
 
 func TestWriteMergedStructureGroundedOtherDocRowIsRetained(t *testing.T) {
 	kb := "kb1"
+	entityA := datasetEntityRow(t, kb, "tpl1", "A", "component", "A desc", "graph", "knowledge_graph", []string{"docA"}, []string{"cA"}, map[string]int{"docA": 1})
+	entityB := datasetEntityRow(t, kb, "tpl1", "B", "component", "B desc", "graph", "knowledge_graph", []string{"docA"}, []string{"cA"}, map[string]int{"docA": 1})
 	existing := datasetRelationRow(t, kb, "tpl1", "A", "B", "part_of", "A rel\nB rel", "graph", "knowledge_graph", []string{"docA", "docB"}, []string{"cA", "cB"}, "")
 	groundedDocA := docRelationRow(t, "docA", kb, "tpl1", "A", "B", "part_of", "A grounded", "graph", "knowledge_graph", []string{"cA"}, "grounded")
-	eng := newIncrementalStructureEngine(existing, groundedDocA)
+	eng := newIncrementalStructureEngine(entityA, entityB, existing, groundedDocA)
 	w := engineWriter{eng: eng}
 
 	err := w.WriteMergedStructure(context.Background(), "t1", kb, nil, StructureMergeScope{
@@ -615,5 +619,140 @@ func TestMergeStructureDatasetLegacyScopeRetractsWithoutNewBuckets(t *testing.T)
 	}
 	if len(fw.scope.AffectedDocs) != 2 {
 		t.Fatalf("writer did not receive retraction scope: %+v", fw.scope.AffectedDocs)
+	}
+}
+
+func TestWriteMergedStructureSanitizesDescriptionsAndMasksPhones(t *testing.T) {
+	kb := "kb1"
+	eng := newIncrementalStructureEngine()
+	w := engineWriter{eng: eng}
+	buckets := []StructureBucket{
+		{
+			Name: "黄堡", Type: "component", Description: "·黄堡 联系电话：13812345678",
+			CompileKwd: "graph", TemplateID: "tpl1", TemplateKind: "knowledge_graph",
+			SourceDocIDs: []string{"docA"}, SourceChunkIDs: []string{"c1"},
+			MentionByDoc: map[string]int{"docA": 1}, MentionCount: 1,
+		},
+		{
+			Name: "噪声实体", Type: "component", Description: "联系电话：13812345678",
+			CompileKwd: "graph", TemplateID: "tpl1", TemplateKind: "knowledge_graph",
+			SourceDocIDs: []string{"docA"}, SourceChunkIDs: []string{"c2"},
+			MentionByDoc: map[string]int{"docA": 1}, MentionCount: 1,
+		},
+	}
+	if err := w.WriteMergedStructure(context.Background(), "t1", kb, buckets, StructureMergeScope{AffectedDocs: map[string][]string{"docA": {"structure"}}}); err != nil {
+		t.Fatalf("WriteMergedStructure: %v", err)
+	}
+	rows := engineDatasetRows(eng, "entity")
+	if len(rows) != 1 {
+		t.Fatalf("expected noise-only entity to be dropped, got %+v", rows)
+	}
+	desc := fmt.Sprint(structureRowPayload(rows[0])["description"])
+	if desc != "黄堡 联系电话：138****5678" {
+		t.Fatalf("description = %q, want sanitized and masked", desc)
+	}
+	for _, field := range []string{"content_ltks", "content_sm_ltks"} {
+		text := fmt.Sprint(rows[0][field])
+		if strings.Contains(text, "13812345678") {
+			t.Fatalf("%s leaked unmasked phone: %q", field, text)
+		}
+		if !strings.Contains(text, "138****5678") {
+			t.Fatalf("%s = %q, want masked phone searchable", field, text)
+		}
+	}
+}
+
+func TestWriteMergedStructureDropsRelationsToEmptyEntityAndRetiresOldRelation(t *testing.T) {
+	kb := "kb1"
+	oldRelation := datasetRelationRow(t, kb, "tpl1", "A", "B", "part_of", "old relation", "graph", "knowledge_graph", []string{"docA"}, []string{"cA"}, "")
+	eng := newIncrementalStructureEngine(oldRelation)
+	w := engineWriter{eng: eng}
+	buckets := []StructureBucket{
+		{
+			Name: "A", Type: "component", Description: "·",
+			CompileKwd: "graph", TemplateID: "tpl1", TemplateKind: "knowledge_graph",
+			SourceDocIDs: []string{"docA"}, SourceChunkIDs: []string{"cA"},
+			MentionByDoc: map[string]int{"docA": 1}, MentionCount: 1,
+		},
+		{
+			Name: "B", Type: "component", Description: "B desc",
+			CompileKwd: "graph", TemplateID: "tpl1", TemplateKind: "knowledge_graph",
+			SourceDocIDs: []string{"docA"}, SourceChunkIDs: []string{"cA"},
+			MentionByDoc: map[string]int{"docA": 1}, MentionCount: 1,
+		},
+		{
+			Name: "A -> B", Type: "relation", FromEntity: "A", ToEntity: "B", RelationType: "part_of", Description: "fresh relation",
+			CompileKwd: "graph", TemplateID: "tpl1", TemplateKind: "knowledge_graph",
+			SourceDocIDs: []string{"docA"}, SourceChunkIDs: []string{"cA"},
+		},
+	}
+	if err := w.WriteMergedStructure(context.Background(), "t1", kb, buckets, StructureMergeScope{AffectedDocs: map[string][]string{"docA": {"structure"}}}); err != nil {
+		t.Fatalf("WriteMergedStructure: %v", err)
+	}
+	entities := engineDatasetRows(eng, "entity")
+	if len(entities) != 1 || structureString(entities[0]["name_kwd"]) != "b" {
+		t.Fatalf("expected only entity B, got %+v", entities)
+	}
+	if relations := engineDatasetRows(eng, "relation"); len(relations) != 0 {
+		t.Fatalf("relation to dropped entity must not survive: %+v", relations)
+	}
+	for _, row := range eng.rows {
+		if structureString(row["id"]) == structureString(oldRelation["id"]) {
+			t.Fatalf("old relation row id %v was not retired", oldRelation["id"])
+		}
+	}
+}
+
+func TestWriteMergedStructureKeepsRelationToAliasEndpoint(t *testing.T) {
+	kb := "kb1"
+	eng := newIncrementalStructureEngine()
+	w := engineWriter{eng: eng}
+	buckets := []StructureBucket{
+		{
+			Name: "陕西省桃曲坡水库灌溉中心", Aliases: []string{"省桃曲坡水库灌溉中心"}, Type: "organization", Description: "灌溉中心 desc",
+			CompileKwd: "graph", TemplateID: "tpl1", TemplateKind: "knowledge_graph",
+			SourceDocIDs: []string{"docA"}, SourceChunkIDs: []string{"c1"},
+			MentionByDoc: map[string]int{"docA": 1}, MentionCount: 1,
+		},
+		{
+			Name: "桃曲坡水库", Type: "engineering_object", Description: "水库 desc",
+			CompileKwd: "graph", TemplateID: "tpl1", TemplateKind: "knowledge_graph",
+			SourceDocIDs: []string{"docA"}, SourceChunkIDs: []string{"c1"},
+			MentionByDoc: map[string]int{"docA": 1}, MentionCount: 1,
+		},
+		{
+			Name: "省桃曲坡水库灌溉中心 -> 桃曲坡水库", Type: "relation",
+			FromEntity: "省桃曲坡水库灌溉中心", ToEntity: "桃曲坡水库", RelationType: "manages", Description: "中心管理水库",
+			CompileKwd: "graph", TemplateID: "tpl1", TemplateKind: "knowledge_graph",
+			SourceDocIDs: []string{"docA"}, SourceChunkIDs: []string{"c1"},
+		},
+	}
+	if err := w.WriteMergedStructure(context.Background(), "t1", kb, buckets, StructureMergeScope{AffectedDocs: map[string][]string{"docA": {"structure"}}}); err != nil {
+		t.Fatalf("WriteMergedStructure: %v", err)
+	}
+	if relations := engineDatasetRows(eng, "relation"); len(relations) != 1 {
+		t.Fatalf("relation with alias endpoint must survive, got %+v", relations)
+	}
+}
+
+func TestWriteMergedStructureKeepsRelationToUntouchedExistingEntity(t *testing.T) {
+	kb := "kb1"
+	entityA := datasetEntityRow(t, kb, "tpl1", "A", "component", "A desc", "graph", "knowledge_graph", []string{"docC"}, []string{"cC"}, map[string]int{"docC": 1})
+	entityB := datasetEntityRow(t, kb, "tpl1", "B", "component", "B desc", "graph", "knowledge_graph", []string{"docC"}, []string{"cC"}, map[string]int{"docC": 1})
+	eng := newIncrementalStructureEngine(entityA, entityB)
+	w := engineWriter{eng: eng}
+	buckets := []StructureBucket{{
+		Name: "A -> B", Type: "relation", FromEntity: "A", ToEntity: "B", RelationType: "part_of", Description: "A to B",
+		CompileKwd: "graph", TemplateID: "tpl1", TemplateKind: "knowledge_graph",
+		SourceDocIDs: []string{"docA"}, SourceChunkIDs: []string{"cA"},
+	}}
+	if err := w.WriteMergedStructure(context.Background(), "t1", kb, buckets, StructureMergeScope{AffectedDocs: map[string][]string{"docA": {"structure"}}}); err != nil {
+		t.Fatalf("WriteMergedStructure: %v", err)
+	}
+	if relations := engineDatasetRows(eng, "relation"); len(relations) != 1 {
+		t.Fatalf("relation to untouched existing entities must survive: %+v", relations)
+	}
+	if entities := engineDatasetRows(eng, "entity"); len(entities) != 2 {
+		t.Fatalf("untouched existing entities must remain: %+v", entities)
 	}
 }

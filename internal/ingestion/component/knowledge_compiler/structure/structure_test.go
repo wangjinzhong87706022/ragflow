@@ -409,19 +409,19 @@ func TestExtractHypergraphSkipsEdgesWithoutEntities(t *testing.T) {
 
 func TestPayloadChunkIDs(t *testing.T) {
 	payload := map[string]any{"source_chunk_ids": []any{"c1", "nope", "c1"}}
-	got := payloadChunkIDs(payload, []string{"c1", "c2"})
+	got := payloadChunkIDs(payload, []string{"c1", "c2"}, []string{"c1", "c2"})
 	if len(got) != 1 || got[0] != "c1" {
 		t.Fatalf("filter+dedupe failed: %v", got)
 	}
 	// Fallback: none of the model's ids belong to the batch -> all batch ids.
 	payload = map[string]any{"source_chunk_ids": []any{"nope"}}
-	got = payloadChunkIDs(payload, []string{"c1", "c2"})
+	got = payloadChunkIDs(payload, []string{"c1", "c2"}, []string{"c1", "c2"})
 	if len(got) != 2 {
 		t.Fatalf("fallback to batch ids failed: %v", got)
 	}
 	// A bare string is accepted (mirrors Python).
 	payload = map[string]any{"source_chunk_ids": "c2"}
-	got = payloadChunkIDs(payload, []string{"c1", "c2"})
+	got = payloadChunkIDs(payload, []string{"c1", "c2"}, []string{"c1", "c2"})
 	if len(got) != 1 || got[0] != "c2" {
 		t.Fatalf("string form failed: %v", got)
 	}
@@ -587,7 +587,7 @@ func TestStructureSkipsSelfLoopRelations(t *testing.T) {
 		{"type": "linked", "source": "Root", "target": "Root"},
 		{"type": "linked", "source": "Root", "target": "Child"},
 		{"type": "linked", "source": "Root", "target": "Missing"},
-	}, []string{"c1"}, "")
+	}, []string{"c1"}, nil, "")
 	if err != nil {
 		t.Fatalf("buildRows: %v", err)
 	}

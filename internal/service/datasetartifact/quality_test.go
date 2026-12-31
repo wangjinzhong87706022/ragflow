@@ -60,6 +60,10 @@ func TestEvaluateGraphQualityPass(t *testing.T) {
 	if report.Ratios.EntityNameGrounded != 1 || report.Ratios.RelationGrounded != 1 || report.Ratios.Verified != 1 || report.Ratios.IsolatedEntities != 0 || report.Ratios.NumbersGrounded != 1 {
 		t.Fatalf("ratios = %+v", report.Ratios)
 	}
+	if report.RelationGroundedCanonical != 1 || report.RelationGroundedAlias != 0 || report.RelationUngrounded != 0 {
+		t.Fatalf("alias-aware counters = canonical %d / alias %d / ungrounded %d, want 1/0/0",
+			report.RelationGroundedCanonical, report.RelationGroundedAlias, report.RelationUngrounded)
+	}
 }
 
 func TestEvaluateGraphQualityEmpty(t *testing.T) {
@@ -376,5 +380,107 @@ func TestGraphAllowedVocabularyPascalCaseTemplateKeys(t *testing.T) {
 	}
 	if !predicates["located_in"] {
 		t.Fatalf("allowed predicates = %v, want located_in from RelationSpecification", predicates)
+	}
+}
+
+func TestEvaluateGraphQualityAliasAwareRelationCounters(t *testing.T) {
+	rows := []map[string]interface{}{
+		qualityRow("e1", "entity", qualityPayload(t, map[string]interface{}{
+			"name": "灌溉调度", "type": "dispatch", "confidence": "verified",
+			"aliases": []string{"灌溉"}, "source_chunk_ids": []string{"c1"},
+		})),
+		qualityRow("e2", "entity", qualityPayload(t, map[string]interface{}{
+			"name": "桃曲坡水库", "type": "reservoir", "confidence": "verified",
+			"source_chunk_ids": []string{"c1"},
+		})),
+		qualityRow("e3", "entity", qualityPayload(t, map[string]interface{}{
+			"name": "渭河流域", "type": "region", "confidence": "verified",
+			"source_chunk_ids": []string{"c1"},
+		})),
+		qualityRow("r1", "relation", qualityPayload(t, map[string]interface{}{
+			"from": "灌溉调度", "to": "桃曲坡水库", "type": "applies_to", "confidence": "verified",
+			"source_chunk_ids": []string{"c1"},
+		})),
+		qualityRow("r2", "relation", qualityPayload(t, map[string]interface{}{
+			"from": "灌溉调度", "to": "桃曲坡水库", "type": "applies_to", "confidence": "verified",
+			"source_chunk_ids": []string{"c2"},
+		})),
+	}
+	report := evaluateQuality(rows, map[string]string{
+		"c1": "桃曲坡水库负责灌溉。",
+		"c2": "桃曲坡水库位于渭河流域。",
+	}, map[string]bool{"dispatch": true, "reservoir": true, "region": true}, map[string]bool{"applies_to": true})
+	if report.RelationGrounded != 0 || report.RelationsUngrounded != 2 {
+		t.Fatalf("strict grounded/ungrounded = %d/%d, want 0/2", report.RelationGrounded, report.RelationsUngrounded)
+	}
+	if report.RelationGroundedCanonical != 0 || report.RelationGroundedAlias != 1 || report.RelationUngrounded != 1 {
+		t.Fatalf("alias-aware counters = canonical %d / alias %d / ungrounded %d, want 0/1/1",
+			report.RelationGroundedCanonical, report.RelationGroundedAlias, report.RelationUngrounded)
+	}
+	if report.Grade != "fail" {
+		t.Fatalf("grade = %q, want fail: alias-aware counters must not relax the strict grade", report.Grade)
+	}
+}
+
+func TestEvaluateGraphQualityMaskedPhonesExcludedFromNumbers(t *testing.T) {
+	rows := []map[string]interface{}{
+		qualityRow("e1", "entity", qualityPayload(t, map[string]interface{}{
+			"name": "值班室", "type": "organization", "confidence": "verified",
+			"description":      "值班电话：138****5678，传真0919-***4567，库容786.8万立方米。",
+			"source_chunk_ids": []string{"c1"},
+		})),
+	}
+	report := evaluateQuality(rows, map[string]string{
+		"c1": "值班室值班电话13812345678，传真09195324567，库容786.8万立方米。",
+	}, map[string]bool{"organization": true}, nil)
+	if report.NumbersTotal != 1 || report.NumbersGrounded != 1 || report.NumbersAbsent != 0 {
+		t.Fatalf("numbers total/grounded/absent = %d/%d/%d, want 1/1/0",
+			report.NumbersTotal, report.NumbersGrounded, report.NumbersAbsent)
+	}
+	for _, check := range report.WarningChecks {
+		if check.Kind == "number_absent" {
+			t.Fatalf("masked phones must not produce number_absent: %+v", check.Findings)
+		}
+	}
+}
+
+func TestEvaluateGraphQualityMaskedPhoneDescriptionGrounding(t *testing.T) {
+	rows := []map[string]interface{}{
+		qualityRow("e1", "entity", qualityPayload(t, map[string]interface{}{
+			"name": "桃曲坡水库", "type": "reservoir", "confidence": "verified", "source_chunk_ids": []string{"c1"},
+		})),
+		qualityRow("e2", "entity", qualityPayload(t, map[string]interface{}{
+			"name": "值班室", "type": "organization", "confidence": "verified", "source_chunk_ids": []string{"c1"},
+		})),
+		qualityRow("r1", "relation", qualityPayload(t, map[string]interface{}{
+			"from": "桃曲坡水库", "to": "值班室", "type": "has", "confidence": "verified",
+			"description":      "桃曲坡水库值班室值班电话138****5678。",
+			"source_chunk_ids": []string{"c1"},
+		})),
+	}
+	report := evaluateQuality(rows, map[string]string{
+		"c1": "桃曲坡水库值班室值班电话13812345678。",
+	}, map[string]bool{"reservoir": true, "organization": true}, map[string]bool{"has": true})
+	if report.RelationDescGrounded != 1 || report.RelationDescNotGrounded != 0 {
+		t.Fatalf("relation desc grounded/not_grounded = %d/%d, want 1/0",
+			report.RelationDescGrounded, report.RelationDescNotGrounded)
+	}
+	if report.NumbersAbsent != 0 {
+		t.Fatalf("numbers absent = %d, want 0", report.NumbersAbsent)
+	}
+}
+
+func TestEvaluateGraphQualityEntityNameGroundingIgnoresPunctuation(t *testing.T) {
+	rows := []map[string]interface{}{
+		qualityRow("e1", "entity", qualityPayload(t, map[string]interface{}{
+			"name": "库水位达到790.5米且仍有上涨趋势", "type": "constraint",
+			"confidence": "verified", "source_chunk_ids": []string{"c1"},
+		})),
+	}
+	report := evaluateQuality(rows, map[string]string{
+		"c1": "库水位达到790.5米，且仍有上涨趋势时应加强巡查。",
+	}, map[string]bool{"constraint": true}, nil)
+	if report.EntityNamesMissing != 0 || report.EntityNameGrounded != 1 {
+		t.Fatalf("missing/grounded = %d/%d, want 0/1; failed=%v", report.EntityNamesMissing, report.EntityNameGrounded, report.FailedChecks)
 	}
 }

@@ -155,7 +155,7 @@ func anchorReplacementPayload(row alignmentRow, targets []alignmentAnchorExistin
 	aliases := make([]string, 0)
 	addAlias := func(alias string) {
 		alias = strings.TrimSpace(alias)
-		if alias == "" || normMention(alias) == normMention(row.canonical) {
+		if alias == "" || normMention(alias) == normMention(row.canonical) || AlignmentAliasExcluded(row.entityType, row.canonical, alias) {
 			return
 		}
 		if citedText != "" && !mentionInText(alias, citedText) {
@@ -194,7 +194,7 @@ func anchorReplacementPayload(row alignmentRow, targets []alignmentAnchorExistin
 	return base, renames
 }
 
-func rewriteAnchorRelationProducts(ctx context.Context, deps common.Deps, cfg CompileConfig, prods []common.Product, renames map[string]string) ([]common.Product, error) {
+func rewriteRelationProducts(ctx context.Context, deps common.Deps, cfg CompileConfig, prods []common.Product, renames map[string]string) ([]common.Product, error) {
 	if len(renames) == 0 {
 		return prods, nil
 	}
@@ -484,7 +484,7 @@ func anchorAlignmentEntities(ctx context.Context, deps common.Deps, cfg CompileC
 		return prods, nil
 	}
 	batchIDs := sortedChunkIDs(chunkTexts)
-	rowsBuilt, err := buildRows(ctx, deps, cfg, payloads, nil, batchIDs, strings.Join(sources, "\n"))
+	rowsBuilt, err := buildRows(ctx, deps, cfg, payloads, nil, batchIDs, batchIDs, strings.Join(sources, "\n"))
 	if err != nil {
 		return nil, err
 	}
@@ -495,7 +495,7 @@ func anchorAlignmentEntities(ctx context.Context, deps common.Deps, cfg CompileC
 		}
 		out = append(out, prod)
 	}
-	out, err = rewriteAnchorRelationProducts(ctx, deps, cfg, out, renames)
+	out, err = rewriteRelationProducts(ctx, deps, cfg, out, renames)
 	if err != nil {
 		return nil, err
 	}

@@ -568,7 +568,10 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 			if !structureBucketWritable(b) {
 				continue
 			}
-			desc := strings.TrimSpace(b.Description)
+			desc := kccommon.SanitizeGraphDescription(b.Description)
+			if desc == "" {
+				continue
+			}
 			template := structureTemplateIdentity(b.TemplateID, b.TemplateKind)
 			bid := datasetLevelStructureID(tenant, kb, template, b.Name, b.Type, b.CompileKwd, b.RelationType)
 			ckwd := b.CompileKwd
@@ -860,6 +863,7 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 	const pageSize = 500
 	deleteSet := map[string]bool{}
 	existingByIdentity := map[string][]map[string]interface{}{}
+	var loadedEntityRows []map[string]interface{}
 	for offset := 0; ; offset += pageSize {
 		res, err := eng.Search(ctx, &types.SearchRequest{
 			IndexNames: []string{baseName},
@@ -889,6 +893,9 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 		for _, row := range res.Chunks {
 			if !isDatasetStructureRow(row) {
 				continue
+			}
+			if strings.EqualFold(structureRowType(row), "entity") {
+				loadedEntityRows = append(loadedEntityRows, row)
 			}
 			identity := structureRowIdentity(row)
 			if _, ok := newIndex[identity]; ok {
@@ -1077,6 +1084,109 @@ func planStructureMerge(ctx context.Context, eng engine.DocEngine, baseName, ten
 		}
 		results = append(results, *survivor)
 	}
+
+	// Clean descriptions on the final result set before validation and
+	// persistence. A bucket that becomes non-writable (empty name or
+	// description) is dropped and its superseded rows are retired.
+	cleanedResults := make([]StructureBucket, 0, len(results))
+	for _, bucket := range results {
+		bucket.Description = kccommon.SanitizeGraphDescription(bucket.Description)
+		if !structureBucketWritable(bucket) {
+			for _, row := range existingByIdentity[structureBucketIdentity(bucket)] {
+				if id := structureString(row["id"]); id != "" {
+					deleteSet[id] = true
+				}
+			}
+			continue
+		}
+		cleanedResults = append(cleanedResults, bucket)
+	}
+	results = cleanedResults
+
+	// Validate relation endpoints against the final writable entity set in the
+	// same template + compile-kind group. Endpoints may match canonical names or
+	// aliases of final entities and unaffected existing entity rows. Relations
+	// that still dangle after reconciliation are removed together with every old
+	// row id they owned.
+	entityEndpoints := map[structureAliasGroup]map[string]bool{}
+	addEndpointName := func(group structureAliasGroup, name string) {
+		for _, key := range structureAliasLookupKeys(name) {
+			set := entityEndpoints[group]
+			if set == nil {
+				set = map[string]bool{}
+				entityEndpoints[group] = set
+			}
+			set[key] = true
+		}
+	}
+	resultEntityIdentities := map[string]bool{}
+	for _, bucket := range results {
+		if bucket.FromEntity != "" || bucket.ToEntity != "" {
+			continue
+		}
+		resultEntityIdentities[structureBucketIdentity(bucket)] = true
+		group := structureAliasGroup{
+			template: structureTemplateIdentity(bucket.TemplateID, bucket.TemplateKind),
+			ckwd:     structureCompileKind(bucket.CompileKwd),
+		}
+		addEndpointName(group, bucket.Name)
+		for _, alias := range append(append([]string{}, bucket.Aliases...), bucket.OriginalNames...) {
+			addEndpointName(group, alias)
+		}
+	}
+	for _, row := range loadedEntityRows {
+		if id := structureString(row["id"]); id != "" && deleteSet[id] {
+			continue
+		}
+		if resultEntityIdentities[structureRowIdentity(row)] {
+			continue
+		}
+		group := structureAliasGroup{
+			template: structureTemplateIdentity(firstStructureTemplateID(row), types.CompilationKind(row)),
+			ckwd:     structureCompileKind(types.CompilationKind(row)),
+		}
+		payload := structureRowPayload(row)
+		name := structureString(row["name_kwd"])
+		if name == "" {
+			name = structureString(payload["name"])
+		}
+		addEndpointName(group, name)
+		for _, alias := range structurePayloadAliases(payload) {
+			addEndpointName(group, alias)
+		}
+	}
+	hasEndpoint := func(group structureAliasGroup, name string) bool {
+		set := entityEndpoints[group]
+		if len(set) == 0 {
+			return false
+		}
+		for _, key := range structureAliasLookupKeys(name) {
+			if set[key] {
+				return true
+			}
+		}
+		return false
+	}
+	validatedResults := make([]StructureBucket, 0, len(results))
+	for _, bucket := range results {
+		if bucket.FromEntity != "" || bucket.ToEntity != "" {
+			group := structureAliasGroup{
+				template: structureTemplateIdentity(bucket.TemplateID, bucket.TemplateKind),
+				ckwd:     structureCompileKind(bucket.CompileKwd),
+			}
+			if !hasEndpoint(group, bucket.FromEntity) || !hasEndpoint(group, bucket.ToEntity) {
+				for _, row := range existingByIdentity[structureBucketIdentity(bucket)] {
+					if id := structureString(row["id"]); id != "" {
+						deleteSet[id] = true
+					}
+				}
+				continue
+			}
+		}
+		validatedResults = append(validatedResults, bucket)
+	}
+	results = validatedResults
+
 	ids := make([]string, 0, len(deleteSet))
 	for id := range deleteSet {
 		ids = append(ids, id)

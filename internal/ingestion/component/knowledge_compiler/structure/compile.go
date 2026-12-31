@@ -140,29 +140,16 @@ func unwrapItems(raw map[string]any, fallbackKeys ...string) []map[string]any {
 }
 
 // payloadChunkIDs mirrors _struct_payload_chunk_ids: keep only model-selected
-// chunk IDs that belong to the current batch; fall back to all batch ids when
-// the model returned none that qualify.
-func payloadChunkIDs(payload map[string]any, batchIDs []string) []string {
-	var rawIDs []string
-	switch v := payload["source_chunk_ids"].(type) {
-	case string:
-		rawIDs = []string{v}
-	case []any:
-		for _, e := range v {
-			if s, ok := e.(string); ok {
-				rawIDs = append(rawIDs, s)
-			}
-		}
-	case []string:
-		rawIDs = v
-	}
-	allowed := make(map[string]bool, len(batchIDs))
-	for _, id := range batchIDs {
+// chunk IDs that belong to the allowed document/batch chunk set; fall back to
+// the batch ids when the model returned none that qualify.
+func payloadChunkIDs(payload map[string]any, allowedIDs, fallbackIDs []string) []string {
+	allowed := make(map[string]bool, len(allowedIDs))
+	for _, id := range allowedIDs {
 		allowed[id] = true
 	}
 	var selected []string
 	seen := map[string]bool{}
-	for _, id := range rawIDs {
+	for _, id := range rawChunkIDList(payload["source_chunk_ids"]) {
 		id = strings.TrimSpace(id)
 		if allowed[id] && !seen[id] {
 			selected = append(selected, id)
@@ -170,9 +157,37 @@ func payloadChunkIDs(payload map[string]any, batchIDs []string) []string {
 		}
 	}
 	if len(selected) == 0 {
-		return append([]string{}, batchIDs...)
+		return append([]string{}, fallbackIDs...)
 	}
 	return selected
+}
+
+// payloadEvidenceChunkIDs returns verified evidence chunk ids that belong to
+// the allowed chunk set, in payload order.
+func payloadEvidenceChunkIDs(payload map[string]any, allowed map[string]bool) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(entry map[string]any) {
+		id := strings.TrimSpace(stringOf(entry["chunk_id"]))
+		if id == "" || !allowed[id] || seen[id] {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	switch list := payload["evidence"].(type) {
+	case []any:
+		for _, item := range list {
+			if entry, ok := item.(map[string]any); ok {
+				add(entry)
+			}
+		}
+	case []map[string]any:
+		for _, entry := range list {
+			add(entry)
+		}
+	}
+	return out
 }
 
 // payloadDescription mirrors _struct_payload_description: concat the string
@@ -288,8 +303,12 @@ func parsePayload(content string) map[string]any {
 // products, mirroring _struct_process_batch: embedding input is
 // payloadDescription(payload); content is the payload JSON (
 // content_with_weight); source_chunk_ids are the model's picks filtered to
-// the batch; the stable row id hashes (content, doc_id, template_id).
-func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, edges []map[string]any, batchIDs []string, sourceText string) ([]common.Product, error) {
+// the allowed chunk set and synchronized between payload and meta; the stable
+// row id hashes (content, doc_id, template_id).
+func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, edges []map[string]any, batchIDs, allowedIDs []string, sourceText string) ([]common.Product, error) {
+	if len(allowedIDs) == 0 {
+		allowedIDs = batchIDs
+	}
 	srcField, tgtField := RelationMemberFields(cfg.ParserConfig)
 	// Deterministic normalization runs before row construction so that both
 	// document-level products and the dataset-level merge see canonical names.
@@ -315,7 +334,23 @@ func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, 
 		payload map[string]any
 	}
 	specs := make([]spec, 0, len(nodes)+len(edges))
+	sanitizeDescription := func(payload map[string]any) {
+		if payload == nil {
+			return
+		}
+		desc, ok := payload["description"].(string)
+		if !ok {
+			return
+		}
+		cleaned := common.SanitizeGraphDescription(desc)
+		if cleaned == "" {
+			delete(payload, "description")
+			return
+		}
+		payload["description"] = cleaned
+	}
 	for _, p := range nodes {
+		sanitizeDescription(p)
 		specs = append(specs, spec{kind: "entity", payload: p})
 	}
 	for _, p := range edges {
@@ -330,6 +365,7 @@ func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, 
 		if _, ok := entityKeys[normalizeRelationEndpointKey(to)]; !ok {
 			continue
 		}
+		sanitizeDescription(p)
 		specs = append(specs, spec{kind: "relation", payload: p})
 	}
 	if len(specs) == 0 {
@@ -358,6 +394,12 @@ func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, 
 			s.payload = map[string]any{}
 		}
 		s.payload["confidence"] = confidence
+		allowed := make(map[string]bool, len(allowedIDs))
+		for _, id := range allowedIDs {
+			allowed[id] = true
+		}
+		citedIDs := unionChunkIDs(payloadChunkIDs(s.payload, allowedIDs, batchIDs), payloadEvidenceChunkIDs(s.payload, allowed))
+		s.payload["source_chunk_ids"] = citedIDs
 		content := payloadJSON(s.payload)
 		idParts := []string{content, cfg.DocID}
 		if cfg.TemplateID != "" {
@@ -365,7 +407,7 @@ func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, 
 		}
 		meta := map[string]any{
 			"kind":             s.kind,
-			"source_chunk_ids": payloadChunkIDs(s.payload, batchIDs),
+			"source_chunk_ids": citedIDs,
 			// mention_count carries the payload's own count when it
 			// carries one, else 1 (never a synthesized constant).
 			"mention_count": mentionCountOf(s.payload),
@@ -406,6 +448,63 @@ func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, 
 		})
 	}
 	return rows, nil
+}
+
+// sanitizeProductDescriptions applies the shared graph description sanitizer
+// to every final product and re-embeds rows whose description changed.
+func sanitizeProductDescriptions(ctx context.Context, deps common.Deps, cfg CompileConfig, prods []common.Product) ([]common.Product, error) {
+	changedIdx := make([]int, 0)
+	texts := make([]string, 0)
+	for i := range prods {
+		payload := parsePayload(prods[i].Content)
+		if payload == nil {
+			continue
+		}
+		desc, ok := payload["description"].(string)
+		if !ok {
+			continue
+		}
+		cleaned := common.SanitizeGraphDescription(desc)
+		if cleaned == desc {
+			continue
+		}
+		if cleaned == "" {
+			delete(payload, "description")
+		} else {
+			payload["description"] = cleaned
+		}
+		content := payloadJSON(payload)
+		prods[i].Content = content
+		idParts := []string{content, cfg.DocID}
+		if cfg.TemplateID != "" {
+			idParts = append(idParts, cfg.TemplateID)
+		}
+		prods[i].ID = common.StableRowID(idParts...)
+		if prods[i].Meta == nil {
+			prods[i].Meta = map[string]any{}
+		}
+		if cleaned == "" {
+			delete(prods[i].Meta, "description")
+		} else if _, exists := prods[i].Meta["description"]; exists {
+			prods[i].Meta["description"] = cleaned
+		}
+		changedIdx = append(changedIdx, i)
+		texts = append(texts, payloadDescription(payload))
+	}
+	if len(changedIdx) == 0 || deps.Embed == nil {
+		return prods, nil
+	}
+	vectors, err := deps.Embed.Encode(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	if len(vectors) != len(changedIdx) {
+		return nil, fmt.Errorf("knowledge_compiler: description sanitize embedding count mismatch (%d vs %d)", len(vectors), len(changedIdx))
+	}
+	for k, idx := range changedIdx {
+		prods[idx].Vector = vectors[k]
+	}
+	return prods, nil
 }
 
 func normalizeRelationEndpointKey(value string) string {

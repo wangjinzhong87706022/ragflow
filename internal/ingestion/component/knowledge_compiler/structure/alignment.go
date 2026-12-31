@@ -24,6 +24,8 @@ type alignmentRow struct {
 	key        string
 	canonical  string
 	forms      []string
+	// excludeForms explicitly forbids aliasing a surface form to this row.
+	excludeForms []string
 	// matchAny/require describe an anchor rule whose canonical spelling is
 	// synthesized rather than literal in the source (e.g. 主汛期汛限水位).
 	// A chunk anchors the row when any matchAny token is present and every
@@ -40,12 +42,13 @@ type alignmentTable struct {
 type alignmentYAMLFile struct {
 	Prompt  string `yaml:"prompt"`
 	Aliases []struct {
-		Type      string   `yaml:"type"`
-		Key       string   `yaml:"key"`
-		Canonical string   `yaml:"canonical"`
-		Forms     []string `yaml:"forms"`
-		MatchAny  []string `yaml:"match_any"`
-		Require   []string `yaml:"require"`
+		Type         string   `yaml:"type"`
+		Key          string   `yaml:"key"`
+		Canonical    string   `yaml:"canonical"`
+		Forms        []string `yaml:"forms"`
+		ExcludeForms []string `yaml:"exclude_forms"`
+		MatchAny     []string `yaml:"match_any"`
+		Require      []string `yaml:"require"`
 	} `yaml:"aliases"`
 }
 
@@ -73,6 +76,7 @@ func loadAlignmentTable() alignmentTable {
 				return out
 			}
 			forms := trimAll(item.Forms)
+			excludeForms := trimAll(item.ExcludeForms)
 			matchAny := trimAll(item.MatchAny)
 			require := trimAll(item.Require)
 			entityType := strings.ToLower(strings.TrimSpace(item.Type))
@@ -80,12 +84,13 @@ func loadAlignmentTable() alignmentTable {
 			canonical := strings.TrimSpace(item.Canonical)
 			if entityType != "" && key != "" && canonical != "" && (len(forms) > 0 || len(matchAny) > 0) {
 				table.rows = append(table.rows, alignmentRow{
-					entityType: entityType,
-					key:        key,
-					canonical:  canonical,
-					forms:      forms,
-					matchAny:   matchAny,
-					require:    require,
+					entityType:   entityType,
+					key:          key,
+					canonical:    canonical,
+					forms:        forms,
+					excludeForms: excludeForms,
+					matchAny:     matchAny,
+					require:      require,
 				})
 			}
 		}
@@ -117,6 +122,35 @@ func normMention(value string) string {
 		b.WriteRune(r)
 	}
 	return strings.ToLower(b.String())
+}
+
+// groundingNorm strips whitespace and punctuation and case-folds so a name
+// matches its source spelling even when the model adds or drops commas,
+// parentheses, quotes, or spaces.
+func groundingNorm(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(value))
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsPunct(r) {
+			continue
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
+// mentionGroundedInText reports whether name occurs in text under the
+// whitespace/punctuation-insensitive grounding match. Names shorter than two
+// normalized runes are too ambiguous to ground.
+func mentionGroundedInText(name, text string) bool {
+	needle := groundingNorm(name)
+	if utf8.RuneCountInString(needle) < 2 {
+		return false
+	}
+	return strings.Contains(groundingNorm(text), needle)
 }
 
 var ontologyEntityTypes = map[string]bool{
@@ -185,6 +219,53 @@ func AlignmentCanonical(entityType string, names ...string) string {
 		}
 	}
 	return ""
+}
+
+// AlignmentAliasExcluded reports whether canonical and alias are explicitly
+// declared non-aliases by an alignment row's exclude_forms list. The check is
+// symmetric: either side may be the row's canonical/form.
+func AlignmentAliasExcluded(entityType, canonical, alias string) bool {
+	entityType = strings.ToLower(strings.TrimSpace(entityType))
+	canonicalNorm := normMention(canonical)
+	aliasNorm := normMention(alias)
+	if entityType == "" || canonicalNorm == "" || aliasNorm == "" || canonicalNorm == aliasNorm {
+		return false
+	}
+	rows := alignmentRows()
+	for i := range rows {
+		row := &rows[i]
+		if row.entityType != entityType || len(row.excludeForms) == 0 {
+			continue
+		}
+		for _, excludedForm := range row.excludeForms {
+			if normMention(excludedForm) == aliasNorm {
+				if alignmentRowMatchesName(*row, canonicalNorm) {
+					return true
+				}
+			}
+			if normMention(excludedForm) == canonicalNorm {
+				if alignmentRowMatchesName(*row, aliasNorm) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func alignmentRowMatchesName(row alignmentRow, nameNorm string) bool {
+	if nameNorm == "" {
+		return false
+	}
+	if normMention(row.canonical) == nameNorm {
+		return true
+	}
+	for _, form := range row.forms {
+		if normMention(form) == nameNorm {
+			return true
+		}
+	}
+	return false
 }
 
 // stageLevel mirrors _struct_stage_level. ASCII roman numerals are matched
@@ -336,24 +417,20 @@ func canonicalizeEntityPayload(payload map[string]any, cited string) (map[string
 		}
 	}
 	canonical := ""
-	explicitRow := false
 	if row != nil {
 		canonical = strings.TrimSpace(row.canonical)
-		explicitRow = canonical != ""
 	} else {
 		canonical = resolveAlignmentCanonical(entityType, name, description)
 	}
 	if canonical == "" {
 		canonical = name
 	}
-	// Explicit alignment rows are deterministic equivalences: the canonical
-	// name does not have to appear literally in the cited chunk. Heuristic
-	// names synthesized from an attribute (e.g. 主汛期 -> 主汛期汛限水位)
-	// still require literal grounding.
-	if canonical != name && (explicitRow || cited == "" || mentionInText(canonical, cited)) {
+	// Even explicit alignment rows only rename to a canonical name that is
+	// grounded in the cited chunk; otherwise the grounded surface form stays.
+	if canonical != name && (cited == "" || mentionGroundedInText(canonical, cited)) {
 		oldName := name
 		payload["name"] = canonical
-		if cited == "" || mentionInText(oldName, cited) {
+		if cited == "" || mentionGroundedInText(oldName, cited) {
 			appendAliasPayload(payload, oldName)
 		}
 		aliasesOut[oldName] = canonical
@@ -365,7 +442,7 @@ func canonicalizeEntityPayload(payload map[string]any, cited string) (map[string
 			if form == "" || normMention(form) == normMention(name) {
 				continue
 			}
-			if cited != "" && !mentionInText(form, cited) {
+			if cited != "" && !mentionGroundedInText(form, cited) {
 				continue
 			}
 			appendAliasPayload(payload, form)
@@ -530,6 +607,9 @@ func entityAliases(item map[string]any, cited string) []string {
 		if textNorm == "" || textNorm == nameNorm || seen[text] {
 			continue
 		}
+		if AlignmentAliasExcluded(entityType, name, text) {
+			continue
+		}
 		aliasKey := alignmentKey(entityType, text, description)
 		if hostKey != "" && aliasKey != "" && hostKey != aliasKey {
 			continue
@@ -602,7 +682,7 @@ func groundAlignmentName(item map[string]any, cited, nameField string) map[strin
 	entityType := strings.ToLower(strings.TrimSpace(stringOf(item["type"])))
 	name := strings.TrimSpace(stringOf(item[nameField]))
 	_, suggested := alignmentIdentity(entityType, name, cited)
-	if suggested != "" && suggested != name && mentionInText(suggested, cited) {
+	if suggested != "" && suggested != name && mentionGroundedInText(suggested, cited) {
 		item[nameField] = suggested
 		if nameField != "name" {
 			item["name"] = suggested
@@ -612,7 +692,7 @@ func groundAlignmentName(item map[string]any, cited, nameField string) map[strin
 	}
 	if row := alignmentRowFor(entityType, name); row != nil {
 		for _, form := range row.forms {
-			if mentionInText(form, cited) {
+			if mentionGroundedInText(form, cited) {
 				appendAliasPayload(item, form)
 			}
 		}
@@ -665,7 +745,7 @@ func inferEntityCitedChunks(item map[string]any, chunkTexts map[string]string, n
 			if cid == "" || seen[cid] {
 				continue
 			}
-			if mentionInText(needle, text) {
+			if mentionGroundedInText(needle, text) {
 				seen[cid] = true
 				picked = append(picked, cid)
 			}
@@ -684,7 +764,7 @@ func adoptCitedEntityName(item map[string]any, cited, nameField string) map[stri
 	if name == "" {
 		return nil
 	}
-	if mentionInText(name, cited) {
+	if mentionGroundedInText(name, cited) {
 		return groundAlignmentName(clone, cited, nameField)
 	}
 	candidates := []string{name}
@@ -706,7 +786,7 @@ func adoptCitedEntityName(item map[string]any, cited, nameField string) map[stri
 	chosen := ""
 	chosenLen := -1
 	for _, text := range candidates {
-		if text == "" || !mentionInText(text, cited) {
+		if text == "" || !mentionGroundedInText(text, cited) {
 			continue
 		}
 		l := utf8.RuneCountInString(normMention(text))
@@ -817,9 +897,7 @@ func collapseAlignedEntities(entities []map[string]any, chunkTexts map[string]st
 				}
 			}
 		}
-		if preferred == "" || alignmentRowFor(entityType, preferred) == nil {
-			preferred = groundedPreferredName(preferred, names, cited)
-		}
+		preferred = groundedPreferredName(preferred, names, cited)
 		base[nameField] = preferred
 		if nameField != "name" {
 			base["name"] = preferred
@@ -880,7 +958,7 @@ func explicitRowCanonical(entityType string, names []string, payloads []map[stri
 // grounded surface name from names, keeping the canonical rename only when the
 // source text actually supports it.
 func groundedPreferredName(preferred string, names []string, cited string) string {
-	if preferred != "" && (cited == "" || mentionInText(preferred, cited)) {
+	if preferred != "" && (cited == "" || mentionGroundedInText(preferred, cited)) {
 		return preferred
 	}
 	best := ""
@@ -890,7 +968,7 @@ func groundedPreferredName(preferred string, names []string, cited string) strin
 		if name == "" {
 			continue
 		}
-		if cited != "" && !mentionInText(name, cited) {
+		if cited != "" && !mentionGroundedInText(name, cited) {
 			continue
 		}
 		l := utf8.RuneCountInString(normMention(name))
@@ -945,14 +1023,12 @@ func dedupeEntitiesExact(entities []map[string]any, nameField string, chunkTexts
 				}
 			}
 			canonical := ""
-			explicit := false
 			if row != nil {
 				canonical = strings.TrimSpace(row.canonical)
-				explicit = canonical != ""
 			} else {
 				canonical = resolveAlignmentCanonical(entityType, name, stringOf(item["description"]))
 			}
-			if canonical != "" && canonical != name && (explicit || itemCited == "" || mentionInText(canonical, itemCited)) {
+			if canonical != "" && canonical != name && (itemCited == "" || mentionGroundedInText(canonical, itemCited)) {
 				appendAliasPayload(item, name)
 				item[nameField] = canonical
 				item["name"] = canonical

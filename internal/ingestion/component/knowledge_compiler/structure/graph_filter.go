@@ -250,17 +250,22 @@ func headingHit(text string, names []string) string {
 }
 
 // splitSentences mirrors re.split(r"(?<=[。！？；\n.!?;])", text): each piece
-// keeps its trailing delimiter.
+// keeps its trailing delimiter. An ASCII dot between two digits is a decimal
+// point or date separator, not a sentence boundary.
 func splitSentences(text string) []string {
 	if text == "" {
 		return nil
 	}
+	runes := []rune(text)
 	var parts []string
 	var b strings.Builder
-	for _, r := range text {
+	for i, r := range runes {
 		b.WriteRune(r)
 		switch r {
 		case '。', '！', '？', '；', '\n', '.', '!', '?', ';':
+			if r == '.' && i > 0 && i+1 < len(runes) && isASCIIDigit(runes[i-1]) && isASCIIDigit(runes[i+1]) {
+				continue
+			}
 			parts = append(parts, b.String())
 			b.Reset()
 		}

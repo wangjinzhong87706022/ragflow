@@ -42,7 +42,7 @@ func TestRelationExpectsEvidence(t *testing.T) {
 	}
 }
 
-func TestValidatePayloadEvidenceSoftKeepsPayloadWithoutEvidence(t *testing.T) {
+func TestValidatePayloadEvidenceSoftKeepsPayloadWithRejectedEvidence(t *testing.T) {
 	textByID := map[string]string{"c1": "The capital is Paris."}
 	payloads := []map[string]any{{
 		"name":     "invented",
@@ -72,6 +72,30 @@ func TestValidatePayloadEvidenceHardDropsThePayload(t *testing.T) {
 	}
 	if len(kept) != 0 {
 		t.Fatalf("hard mode drops the payload, got %d", len(kept))
+	}
+}
+
+func TestValidatePayloadEvidenceHardDropsPayloadWithoutEvidence(t *testing.T) {
+	textByID := map[string]string{"c1": "The capital is Paris."}
+	payloads := []map[string]any{{"name": "invented"}}
+	kept, verified, rejected := ValidatePayloadEvidence(payloads, textByID, EvidenceGateHard)
+	if verified != 0 || rejected != 1 {
+		t.Fatalf("got verified=%d rejected=%d, want 0/1", verified, rejected)
+	}
+	if len(kept) != 0 {
+		t.Fatalf("hard mode drops payloads without evidence, got %d", len(kept))
+	}
+}
+
+func TestValidatePayloadEvidenceSoftKeepsPayloadWithoutEvidence(t *testing.T) {
+	textByID := map[string]string{"c1": "The capital is Paris."}
+	payloads := []map[string]any{{"name": "invented"}}
+	kept, verified, rejected := ValidatePayloadEvidence(payloads, textByID, EvidenceGateSoft)
+	if verified != 0 || rejected != 0 {
+		t.Fatalf("got verified=%d rejected=%d, want 0/0", verified, rejected)
+	}
+	if len(kept) != 1 || kept[0]["name"] != "invented" {
+		t.Fatalf("soft mode keeps payloads without evidence: %v", kept)
 	}
 }
 

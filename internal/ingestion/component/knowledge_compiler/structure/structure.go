@@ -289,7 +289,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 			nodes, edges, _, folded = filterGraphCandidates(nodes, edges, parserConfig, allChunkTexts)
 			filterFolded += folded
 		}
-		rows, err := buildRows(ctx, deps, cfg, nodes, edges, result.batchIDs, result.text)
+		rows, err := buildRows(ctx, deps, cfg, nodes, edges, result.batchIDs, sortedChunkIDs(allChunkTexts), result.text)
 		if err != nil {
 			runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 				"%s-template: embedding failed, %d chunk(s) not compiled (%s): %s",
@@ -343,6 +343,11 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 		if err != nil {
 			return common.Outputs{}, err
 		}
+		prods, err = groundEntityProducts(ctx, deps, cfg, prods, allChunkTexts)
+		if err != nil {
+			return common.Outputs{}, err
+		}
+		prods = common.FilterOrphanRelations(filterSelfLoopRelations(prods))
 	}
 	runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 		"%s-template: dedup done: %d row(s), %d duplicate(s) dropped",
@@ -360,6 +365,14 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 		prods = validateAndCorrectChain(ctx, deps, llmID, prods, chunksByID, compileType)
 	}
 	prods = postprocessAdditionalKind(compileType, prods)
+	prods, err := sanitizeProductDescriptions(ctx, deps, cfg, prods)
+	if err != nil {
+		return common.Outputs{}, err
+	}
+	prods, err = backfillProductEvidence(ctx, deps, cfg, prods, allChunkTexts)
+	if err != nil {
+		return common.Outputs{}, err
+	}
 
 	// stamps the inferred compile kind (list/set/hypergraph) as each
 	// row's compile_kwd; the chunk converter picks it up from Meta.

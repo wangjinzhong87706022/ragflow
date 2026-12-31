@@ -372,7 +372,20 @@ func TestWriteMergedStructureKeepsEntityKeywordLowercase(t *testing.T) {
 }
 
 func TestWriteMergedStructurePreservesDistinctRelationTypes(t *testing.T) {
-	eng := &fakeEngine{engineType: "infinity"}
+	entityRow := func(name string) map[string]interface{} {
+		return map[string]interface{}{
+			"id":                  "entity-" + name,
+			"compile_kwd":         "knowledge_graph",
+			"knowledge_graph_kwd": "entity",
+			"scope_kwd":           "dataset",
+			"available_int":       1,
+			"name_kwd":            strings.ToLower(name),
+			"content_with_weight": `{"name":"` + name + `","type":"organization","description":"entity"}`,
+			"source_doc_ids":      []string{"doc1"},
+			"source_chunk_ids":    []string{"c1"},
+		}
+	}
+	eng := &fakeEngine{engineType: "infinity", searchChunks: []map[string]interface{}{entityRow("Acme Corp"), entityRow("Beta Ltd")}}
 	w := engineWriter{eng: eng}
 	buckets := []StructureBucket{
 		{Name: "Acme Corp -> Beta Ltd", Type: "relation", FromEntity: "Acme Corp", ToEntity: "Beta Ltd", RelationType: "supplies", Description: "supply", CompileKwd: "knowledge_graph", TemplateKind: "knowledge_graph"},

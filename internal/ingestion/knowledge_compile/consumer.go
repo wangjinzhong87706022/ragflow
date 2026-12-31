@@ -2077,11 +2077,22 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 		appendBucket(b, p)
 	}
 	entityNameByAlias := map[string]string{}
+	entityEndpointKeys := map[string]bool{}
+	addEntityEndpointKey := func(name string) {
+		name = normalizedStructureEntityName(name)
+		if name != "" {
+			entityEndpointKeys[name] = true
+		}
+	}
 	for _, entity := range entByKey {
+		addEntityEndpointKey(entity.Name)
+		addEntityEndpointKey(structureCompactName(entity.Name))
 		if name := normalizedStructureEntityName(entity.Name); name != "" {
 			entityNameByAlias[name] = entity.Name
 		}
 		for _, alias := range append(append([]string{}, entity.Aliases...), entity.OriginalNames...) {
+			addEntityEndpointKey(alias)
+			addEntityEndpointKey(structureCompactName(alias))
 			if name := normalizedStructureEntityName(alias); name != "" {
 				if _, ok := entityNameByAlias[name]; !ok {
 					entityNameByAlias[name] = entity.Name
@@ -2104,6 +2115,12 @@ func (c *Consumer) mergeStructureDataset(ctx context.Context, tenant, kb string,
 			bucket.ToEntity = entity.Name
 		} else if name, ok := entityNameByAlias[key.to]; ok {
 			bucket.ToEntity = name
+		}
+		fromKey := normalizedStructureEntityName(bucket.FromEntity)
+		toKey := normalizedStructureEntityName(bucket.ToEntity)
+		if fromKey == "" || toKey == "" || !entityEndpointKeys[fromKey] || !entityEndpointKeys[toKey] {
+			delete(relByKey, key)
+			continue
 		}
 		bucket.Name = bucket.FromEntity + " -> " + bucket.ToEntity
 	}
@@ -2218,6 +2235,7 @@ func appendBucket(b *StructureBucket, p kccommon.Product) {
 			desc = strings.TrimSpace(kccommon.MetaString(p.Meta, "name"))
 		}
 	}
+	desc = kccommon.SanitizeGraphDescription(desc)
 	if desc != "" {
 		if b.Description != "" {
 			b.Description += "\n"

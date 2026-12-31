@@ -1,6 +1,9 @@
 package structure
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNormalizationConfigApplyNodes(t *testing.T) {
 	cfg := loadNormalizationConfig(map[string]any{
@@ -89,5 +92,19 @@ func TestNormalizationConfigEmpty(t *testing.T) {
 	nodes := []map[string]any{{"name": "A"}}
 	if got := cfg.applyNodes(nodes, "doc"); len(got) != 1 || got[0]["name"] != "A" {
 		t.Fatalf("empty config changed nodes: %v", got)
+	}
+}
+
+func TestSplitSentencesKeepsDecimalsAndDates(t *testing.T) {
+	parts := splitSentences("汛限水位786.8米，日期2026.12.31；坝高99米。下一句.")
+	joined := strings.Join(parts, "|")
+	if !strings.Contains(joined, "786.8") || !strings.Contains(joined, "2026.12.31") {
+		t.Fatalf("decimal or date was split: %#v", parts)
+	}
+	if len(parts) != 3 {
+		t.Fatalf("split into %d parts, want 3: %#v", len(parts), parts)
+	}
+	if parts[0] != "汛限水位786.8米，日期2026.12.31；" || parts[1] != "坝高99米。" || parts[2] != "下一句." {
+		t.Fatalf("unexpected parts: %#v", parts)
 	}
 }

@@ -197,7 +197,7 @@ func TestP2BuildRowsPreservesAssignedConfidence(t *testing.T) {
 	nodes := []map[string]any{
 		{"type": "organization", "name": "Alpha", "description": "unrelated", "confidence": "verified", "source_chunk_ids": []string{"c1"}},
 	}
-	rows, err := buildRows(context.Background(), common.Deps{Embed: hashEmbedder{dim: 8}}, cfg, nodes, nil, []string{"c1"}, "totally different source")
+	rows, err := buildRows(context.Background(), common.Deps{Embed: hashEmbedder{dim: 8}}, cfg, nodes, nil, []string{"c1"}, nil, "totally different source")
 	if err != nil {
 		t.Fatalf("buildRows: %v", err)
 	}
@@ -316,19 +316,19 @@ func TestP2CanonicalizeKeepsUngroundedSurfaceForm(t *testing.T) {
 	}
 }
 
-func TestP2ExplicitAlignmentCanonicalUsesRowAndAliases(t *testing.T) {
-	// Explicit row form renames even when the canonical spelling is not in the
-	// cited chunk; the old grounded form is preserved as an alias.
+func TestP2ExplicitAlignmentCanonicalRequiresGrounding(t *testing.T) {
+	// Explicit row canonical names only replace a grounded surface form when
+	// the canonical spelling itself appears in the cited chunk.
 	payload := map[string]any{
 		"type": "organization", "name": "桃曲坡水库灌溉中心",
 		"description": "中心机关",
 	}
 	canonicalizeEntityPayload(payload, "桃曲坡水库灌溉中心负责防汛。")
-	if payload["name"] != "陕西省桃曲坡水库灌溉中心" {
-		t.Fatalf("explicit row canonical name = %v, want 陕西省桃曲坡水库灌溉中心", payload["name"])
+	if payload["name"] != "桃曲坡水库灌溉中心" {
+		t.Fatalf("ungrounded canonical must not rename, name = %v", payload["name"])
 	}
-	if !containsString(payloadAliases(payload), "桃曲坡水库灌溉中心") {
-		t.Fatalf("old form must be kept as grounded alias: %v", payload["aliases"])
+	if containsString(payloadAliases(payload), "陕西省桃曲坡水库灌溉中心") {
+		t.Fatalf("ungrounded canonical must not be stored as alias: %v", payload["aliases"])
 	}
 
 	payload = map[string]any{
@@ -336,22 +336,34 @@ func TestP2ExplicitAlignmentCanonicalUsesRowAndAliases(t *testing.T) {
 		"description": "管理机构",
 	}
 	canonicalizeEntityPayload(payload, "枢纽站负责日常巡查。")
-	if payload["name"] != "桃曲坡水库枢纽管理站" {
-		t.Fatalf("枢纽站 canonical = %v, want 桃曲坡水库枢纽管理站", payload["name"])
+	if payload["name"] != "枢纽站" {
+		t.Fatalf("ungrounded 枢纽站 canonical = %v, want 枢纽站", payload["name"])
 	}
 
-	// Short name normalized through an LLM alias that names an alignment row.
+	// Short name normalized through an LLM alias that names an alignment row
+	// still needs the canonical spelling in the cited text.
 	payload = map[string]any{
 		"type": "organization", "name": "中心",
 		"aliases":     []string{"陕西省桃曲坡水库灌溉中心"},
 		"description": "灌溉中心",
 	}
 	canonicalizeEntityPayload(payload, "中心负责防汛。")
-	if payload["name"] != "陕西省桃曲坡水库灌溉中心" {
-		t.Fatalf("alias-driven canonical = %v, want 陕西省桃曲坡水库灌溉中心", payload["name"])
+	if payload["name"] != "中心" {
+		t.Fatalf("ungrounded alias-driven canonical = %v, want 中心", payload["name"])
 	}
-	if !containsString(payloadAliases(payload), "中心") {
-		t.Fatalf("short name must be kept as alias: %v", payload["aliases"])
+
+	// When the canonical spelling is grounded, the rename applies and the
+	// grounded old surface form is kept as an alias.
+	payload = map[string]any{
+		"type": "organization", "name": "枢纽站",
+		"description": "管理机构",
+	}
+	canonicalizeEntityPayload(payload, "桃曲坡水库枢纽管理站负责日常巡查，原枢纽站已并入。")
+	if payload["name"] != "桃曲坡水库枢纽管理站" {
+		t.Fatalf("grounded canonical name = %v, want 桃曲坡水库枢纽管理站", payload["name"])
+	}
+	if !containsString(payloadAliases(payload), "枢纽站") {
+		t.Fatalf("grounded old form must be kept as alias: %v", payload["aliases"])
 	}
 
 	// 桃曲坡水库管理站 is an explicit form of the hub station row.
@@ -374,7 +386,7 @@ func TestP2EntityAliasesDropsUngroundedAlias(t *testing.T) {
 	}
 }
 
-func TestP2CollapseAlignedEntitiesExplicitCanonical(t *testing.T) {
+func TestP2CollapseAlignedEntitiesRequiresGroundedCanonical(t *testing.T) {
 	chunks := map[string]string{"c1": "桃曲坡水库灌溉中心和枢纽站共同值守。"}
 	entities := []map[string]any{
 		{"type": "organization", "name": "桃曲坡水库灌溉中心", "description": "中心", "source_chunk_ids": []string{"c1"}},
@@ -386,11 +398,28 @@ func TestP2CollapseAlignedEntitiesExplicitCanonical(t *testing.T) {
 	for _, item := range collapsed {
 		names[stringOf(item["name"])] = true
 	}
-	if !names["陕西省桃曲坡水库灌溉中心"] || !names["桃曲坡水库枢纽管理站"] {
-		t.Fatalf("explicit canonical names missing after collapse: %v", names)
+	if !names["桃曲坡水库灌溉中心"] || !names["枢纽站"] {
+		t.Fatalf("grounded surface names missing after collapse: %v", names)
 	}
-	if names["桃曲坡水库灌溉中心"] || names["枢纽站"] {
-		t.Fatalf("surface forms should have folded into explicit canonical rows: %v", names)
+	if names["陕西省桃曲坡水库灌溉中心"] || names["桃曲坡水库枢纽管理站"] {
+		t.Fatalf("ungrounded canonical names must not replace surface forms: %v", names)
+	}
+}
+
+func TestP2CollapseAlignedEntitiesUsesGroundedCanonical(t *testing.T) {
+	chunks := map[string]string{"c1": "陕西省桃曲坡水库灌溉中心和桃曲坡水库枢纽管理站共同值守，原枢纽站已并入。"}
+	entities := []map[string]any{
+		{"type": "organization", "name": "桃曲坡水库灌溉中心", "description": "中心", "source_chunk_ids": []string{"c1"}},
+		{"type": "organization", "name": "陕西省桃曲坡水库灌溉中心", "description": "中心", "source_chunk_ids": []string{"c1"}},
+		{"type": "organization", "name": "枢纽站", "description": "枢纽", "source_chunk_ids": []string{"c1"}},
+	}
+	collapsed, _ := collapseAlignedEntities(entities, chunks, "name")
+	names := map[string]bool{}
+	for _, item := range collapsed {
+		names[stringOf(item["name"])] = true
+	}
+	if !names["陕西省桃曲坡水库灌溉中心"] || !names["桃曲坡水库枢纽管理站"] {
+		t.Fatalf("grounded canonical names missing after collapse: %v", names)
 	}
 }
 
@@ -765,5 +794,23 @@ func TestP1AlignmentAnchorRequiresFloodLevelNumber(t *testing.T) {
 		if stringOf(payload["name"]) == "主汛期汛限水位" {
 			t.Fatalf("flood-limit anchor must require the level number")
 		}
+	}
+}
+
+func TestEntityAliasesRejectExplicitlyExcludedAlias(t *testing.T) {
+	if !AlignmentAliasExcluded("organization", "耀州区防汛抗旱指挥部", "区防汛办") {
+		t.Fatal("区防汛办 must be excluded from 耀州区防汛抗旱指挥部 aliases")
+	}
+	if AlignmentAliasExcluded("organization", "耀州区防汛抗旱指挥部", "耀州区防指") {
+		t.Fatal("unrelated alias should not be excluded")
+	}
+	item := map[string]any{
+		"type":    "organization",
+		"name":    "耀州区防汛抗旱指挥部",
+		"aliases": []string{"区防汛办"},
+	}
+	got := entityAliases(item, "耀州区防汛抗旱指挥部（区防汛办）负责巡查。")
+	if containsString(got, "区防汛办") {
+		t.Fatalf("excluded alias survived entityAliases: %v", got)
 	}
 }

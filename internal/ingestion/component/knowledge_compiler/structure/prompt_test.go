@@ -32,7 +32,7 @@ func TestRenderTypeFieldsExtraFields(t *testing.T) {
 		t.Fatalf("evidence shape missing quote/chunk_id: %s", skel)
 	}
 	// The declared shape must render verbatim, not as a generic placeholder.
-	if strings.Contains(skel, `"evidence": [...]`) {
+	if strings.Contains(skel, `"evidence": [{quote,chunk_id}]`) {
 		t.Fatalf("shape not honoured, fell back to placeholder: %s", skel)
 	}
 	if !strings.Contains(lines, "- evidence (list, optional, omit when not applicable)") {
@@ -72,7 +72,7 @@ func TestRenderTypeFieldsFallsBackToPlaceholder(t *testing.T) {
 		},
 	}
 	_, skel := renderTypeFields(configFields(ent), "English", "entity", configOutputFields(ent))
-	for _, want := range []string{`"evidence": [...]`, `"score": <float>`, `"flag": <true|false>`} {
+	for _, want := range []string{`"evidence": [{quote,chunk_id}]`, `"score": <float>`, `"flag": <true|false>`} {
 		if !strings.Contains(skel, want) {
 			t.Fatalf("expected %s in skeleton: %s", want, skel)
 		}
@@ -87,5 +87,18 @@ func TestRenderTypeFieldsRelationUnaffected(t *testing.T) {
 	}
 	if strings.Contains(skel, `"evidence"`) {
 		t.Fatalf("relation skeleton should not carry an evidence key: %s", skel)
+	}
+}
+
+func TestRenderTypeFieldsStringExtraFieldsEvidenceShape(t *testing.T) {
+	fields := []any{
+		map[string]any{"type": "reservoir", "description": "水库"},
+	}
+	lines, skeleton := renderTypeFields(fields, "zh", "relation", []any{"evidence"})
+	if !strings.Contains(lines, "- evidence (list, required)") {
+		t.Fatalf("string extra field missing from lines: %s", lines)
+	}
+	if !strings.Contains(skeleton, `"evidence": [{quote,chunk_id}]`) {
+		t.Fatalf("evidence default shape missing from skeleton: %s", skeleton)
 	}
 }

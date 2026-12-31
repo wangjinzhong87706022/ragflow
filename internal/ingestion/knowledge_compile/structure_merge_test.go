@@ -667,3 +667,22 @@ func TestMergeStructureDataset_PersonWhitespaceAndTypoCanonicalization(t *testin
 		}
 	}
 }
+
+func TestStructureAliasResolverRejectsExcludedAlias(t *testing.T) {
+	products := []kccommon.Product{
+		{Variant: kccommon.VariantStructure, TemplateID: "tpl1",
+			Content: `{"name":"耀州区防汛抗旱指挥部","type":"organization","aliases":["区防汛办"]}`,
+			Meta:    map[string]any{"kind": "entity", "name": "耀州区防汛抗旱指挥部", "entity_type": "organization"}},
+		{Variant: kccommon.VariantStructure, TemplateID: "tpl1",
+			Content: `{"name":"区防汛办","type":"organization"}`,
+			Meta:    map[string]any{"kind": "entity", "name": "区防汛办", "entity_type": "organization"}},
+	}
+	resolver := buildStructureAliasResolver(products, func(string) NormalizationConfig { return NormalizationConfig{} })
+	group := structureAliasGroup{template: "tpl1", ckwd: compileKwdForVariant(kccommon.VariantStructure)}
+	if got := resolver.canonicalName(group, "区防汛办"); got != "区防汛办" {
+		t.Fatalf("excluded alias merged entities: canonicalName(区防汛办) = %q", got)
+	}
+	if got := resolver.canonicalName(group, "耀州区防汛抗旱指挥部"); got != "耀州区防汛抗旱指挥部" {
+		t.Fatalf("canonicalName(耀州区防汛抗旱指挥部) = %q", got)
+	}
+}

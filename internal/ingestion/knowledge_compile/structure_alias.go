@@ -275,7 +275,7 @@ func buildStructureAliasResolver(products []kccommon.Product, normalizationFor f
 			if person {
 				normAlias = structureCompactName(normAlias)
 			}
-			if normAlias == "" {
+			if normAlias == "" || structure.AlignmentAliasExcluded(typ, primaryDisplay, alias) || structure.AlignmentAliasExcluded(typ, primaryDisplay, normAlias) {
 				continue
 			}
 			candidateAliases = append(candidateAliases, alias)

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
@@ -87,25 +88,31 @@ type GraphQualityReport struct {
 	RelationDescNotGrounded int `json:"relation_desc_not_grounded"`
 	RelationGrounded        int `json:"relation_grounded"`
 	RelationsUngrounded     int `json:"relations_ungrounded"`
-	RelationSameChunk       int `json:"relation_endpoints_same_chunk"`
-	RelationSameSentence    int `json:"relation_endpoints_same_sentence"`
-	NumbersTotal            int `json:"numbers_total"`
-	NumbersGrounded         int `json:"numbers_grounded"`
-	NumbersAbsent           int `json:"numbers_absent_from_source"`
-	SelfLoops               int `json:"self_loops"`
-	DanglingEndpoints       int `json:"dangling_endpoints"`
-	DuplicateNames          int `json:"duplicate_names"`
-	DirectionConflicts      int `json:"direction_conflicts"`
-	UnknownTypes            int `json:"unknown_types"`
-	UnknownPredicates       int `json:"unknown_predicates"`
-	OtherTypes              int `json:"other_types"`
-	IsolatedEntities        int `json:"isolated_entities"`
-	LevelAliasConflicts     int `json:"level_alias_conflicts"`
-	AliasesNotGrounded      int `json:"aliases_not_grounded"`
-	VerifiedRows            int `json:"verified_rows"`
-	GroundedRows            int `json:"grounded_rows"`
-	MissingConfidence       int `json:"missing_confidence"`
-	ScopeMismatchedRows     int `json:"scope_mismatched_rows"`
+	// Parallel alias-aware observation counters. These are mutually exclusive:
+	// canonical grounded (same as RelationGrounded), alias-only grounded, and
+	// not grounded under either reading. They do not relax the strict grade.
+	RelationGroundedCanonical int `json:"relation_grounded_canonical"`
+	RelationGroundedAlias     int `json:"relation_grounded_alias"`
+	RelationUngrounded        int `json:"relation_ungrounded"`
+	RelationSameChunk         int `json:"relation_endpoints_same_chunk"`
+	RelationSameSentence      int `json:"relation_endpoints_same_sentence"`
+	NumbersTotal              int `json:"numbers_total"`
+	NumbersGrounded           int `json:"numbers_grounded"`
+	NumbersAbsent             int `json:"numbers_absent_from_source"`
+	SelfLoops                 int `json:"self_loops"`
+	DanglingEndpoints         int `json:"dangling_endpoints"`
+	DuplicateNames            int `json:"duplicate_names"`
+	DirectionConflicts        int `json:"direction_conflicts"`
+	UnknownTypes              int `json:"unknown_types"`
+	UnknownPredicates         int `json:"unknown_predicates"`
+	OtherTypes                int `json:"other_types"`
+	IsolatedEntities          int `json:"isolated_entities"`
+	LevelAliasConflicts       int `json:"level_alias_conflicts"`
+	AliasesNotGrounded        int `json:"aliases_not_grounded"`
+	VerifiedRows              int `json:"verified_rows"`
+	GroundedRows              int `json:"grounded_rows"`
+	MissingConfidence         int `json:"missing_confidence"`
+	ScopeMismatchedRows       int `json:"scope_mismatched_rows"`
 
 	RelationEvidence GraphQualityRelationEvidence `json:"relation_evidence"`
 
@@ -124,6 +131,7 @@ type GraphQualityReport struct {
 
 var graphNumberPattern = regexp.MustCompile(`\d+(?:\.\d+)?`)
 var graphSentencePattern = regexp.MustCompile(`[。；;!！?？\n\r]+|\.\s+`)
+var graphMaskedPhonePattern = regexp.MustCompile(`[+0-9][0-9+\-()]*\*{2,}[0-9*+\-()]*[0-9]`)
 
 // EvaluateGraphQuality evaluates the graph rows for a dataset or a single
 // document against the source chunks they cite.
@@ -327,7 +335,22 @@ func evaluateGraphQualityRows(report *GraphQualityReport, rows []map[string]inte
 		}
 		seenNames = append(seenNames, ent.nameKey)
 	}
-	longerNames := graphLongerNameIndex(seenNames)
+	endpointAliases := map[string][]string{}
+	allMatchNames := append([]string{}, seenNames...)
+	for _, ent := range entities {
+		if ent.nameKey == "" {
+			continue
+		}
+		for _, alias := range ent.aliases {
+			aliasKey := graphNorm(alias)
+			if aliasKey == "" {
+				continue
+			}
+			endpointAliases[ent.nameKey] = append(endpointAliases[ent.nameKey], aliasKey)
+			allMatchNames = append(allMatchNames, aliasKey)
+		}
+	}
+	longerNames := graphLongerNameIndex(allMatchNames)
 	rawLongerNames := graphLongerNameIndex(rawNames)
 
 	// Confidence is counted on every graph row, independent of entity/relation.
@@ -362,17 +385,18 @@ func evaluateGraphQualityRows(report *GraphQualityReport, rows []map[string]inte
 		seenEntities[dupKey] = true
 
 		cited := graphRowCitedChunks(ent.payload, ent.row, chunkTexts)
-		if ent.nameKey == "" || !graphTextsContain(cited, ent.nameKey) {
+		nameGroundKey := graphGroundingNorm(ent.name)
+		if ent.nameKey == "" || !graphTextsContainGrounding(cited, nameGroundKey) {
 			// The canonical name may be a normalized form of a phrase that does
 			// appear in the source. A grounded alias/normalized_from form counts
 			// separately as alias-grounded rather than as a missing name.
 			aliasGrounded := false
 			for _, alias := range ent.aliases {
-				aliasKey := graphNorm(alias)
-				if aliasKey == "" || aliasKey == ent.nameKey {
+				aliasKey := graphGroundingNorm(alias)
+				if aliasKey == "" || aliasKey == nameGroundKey {
 					continue
 				}
-				if graphTextsContain(cited, aliasKey) {
+				if graphTextsContainGrounding(cited, aliasKey) {
 					aliasGrounded = true
 					break
 				}
@@ -387,11 +411,11 @@ func evaluateGraphQualityRows(report *GraphQualityReport, rows []map[string]inte
 			report.EntityNameGrounded++
 		}
 		for _, alias := range ent.aliases {
-			aliasKey := graphNorm(alias)
-			if aliasKey == "" || aliasKey == ent.nameKey {
+			aliasKey := graphGroundingNorm(alias)
+			if aliasKey == "" || aliasKey == nameGroundKey {
 				continue
 			}
-			if !graphTextsContain(cited, aliasKey) {
+			if !graphTextsContainGrounding(cited, aliasKey) {
 				report.AliasesNotGrounded++
 				collector.add("alias_not_grounded", "warning", "别名未在原文出现", ent.name, "", fmt.Sprintf("别名 %q 没有出现在引用块里", alias))
 			}
@@ -452,9 +476,17 @@ func evaluateGraphQualityRows(report *GraphQualityReport, rows []map[string]inte
 		if sameChunk {
 			report.RelationSameChunk++
 			report.RelationGrounded++
+			report.RelationGroundedCanonical++
 		} else {
 			report.RelationsUngrounded++
 			collector.add("relation_not_grounded", "error", "关系缺少原文证据", "", rel, "引用块中没有同时出现关系两端（较短名称仅出现在更长实体名内不算证据）")
+			fromNames := append([]string{fromKey}, endpointAliases[fromKey]...)
+			toNames := append([]string{toKey}, endpointAliases[toKey]...)
+			if graphRelationInChunkAny(cited, fromNames, toNames, longerNames) {
+				report.RelationGroundedAlias++
+			} else {
+				report.RelationUngrounded++
+			}
 		}
 		if sameSentence {
 			report.RelationSameSentence++
@@ -619,6 +651,32 @@ func graphTextsContain(texts []string, needleNorm string) bool {
 	return false
 }
 
+// graphGroundingNorm strips whitespace and punctuation and case-folds, matching
+// the compiler's entity grounding normalization so punctuation inserted or
+// dropped by extraction does not turn a grounded entity name into a missing one.
+func graphGroundingNorm(text string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(text) {
+		if unicode.IsSpace(r) || unicode.IsPunct(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func graphTextsContainGrounding(texts []string, needleNorm string) bool {
+	if needleNorm == "" {
+		return false
+	}
+	for _, text := range texts {
+		if strings.Contains(graphGroundingNorm(text), needleNorm) {
+			return true
+		}
+	}
+	return false
+}
+
 func graphRowMatchesQualityScope(row map[string]interface{}, scope, documentID string) bool {
 	actualScope := strings.ToLower(strings.TrimSpace(common.FirstEngineString(row["scope_kwd"])))
 	if actualScope != strings.ToLower(strings.TrimSpace(scope)) {
@@ -644,11 +702,11 @@ func graphDescriptionGrounded(desc string, cited []string) bool {
 	}
 	sourceNumbers := map[string]bool{}
 	for _, text := range cited {
-		for _, raw := range graphNumberPattern.FindAllString(text, -1) {
+		for _, raw := range graphNumberPattern.FindAllString(graphStripMaskedPhoneFragments(text), -1) {
 			sourceNumbers[graphNormalizeNumber(raw)] = true
 		}
 	}
-	for _, raw := range graphNumberPattern.FindAllString(desc, -1) {
+	for _, raw := range graphNumberPattern.FindAllString(graphStripMaskedPhoneFragments(desc), -1) {
 		if !sourceNumbers[graphNormalizeNumber(raw)] {
 			return false
 		}
@@ -744,11 +802,11 @@ func graphRelationInSentenceRaw(texts []string, from, to string, longerNames map
 func graphCheckDescriptionNumbers(report *GraphQualityReport, collector *graphQualityCollector, cited []string, desc, entity, relation string) {
 	sourceNumbers := map[string]bool{}
 	for _, text := range cited {
-		for _, raw := range graphNumberPattern.FindAllString(text, -1) {
+		for _, raw := range graphNumberPattern.FindAllString(graphStripMaskedPhoneFragments(text), -1) {
 			sourceNumbers[graphNormalizeNumber(raw)] = true
 		}
 	}
-	for _, raw := range graphNumberPattern.FindAllString(desc, -1) {
+	for _, raw := range graphNumberPattern.FindAllString(graphStripMaskedPhoneFragments(desc), -1) {
 		report.NumbersTotal++
 		norm := graphNormalizeNumber(raw)
 		if sourceNumbers[norm] {
@@ -758,6 +816,13 @@ func graphCheckDescriptionNumbers(report *GraphQualityReport, collector *graphQu
 		report.NumbersAbsent++
 		collector.add("number_absent", "warning", "数字对不上原文", entity, relation, fmt.Sprintf("描述里的数字 %s 在引用块里找不到", raw))
 	}
+}
+
+// graphStripMaskedPhoneFragments removes masked phone fragments such as
+// 138****5678 and 0919-***4567 before numeric grounding, so masked digits are
+// not reported as numbers absent from the source.
+func graphStripMaskedPhoneFragments(text string) string {
+	return graphMaskedPhonePattern.ReplaceAllString(text, " ")
 }
 
 func graphNormalizeNumber(raw string) string {
@@ -863,6 +928,29 @@ func graphOccurrenceCoveredByLonger(textNorm string, start, end int, longerNames
 				return true
 			}
 			offset = longStart + 1
+		}
+	}
+	return false
+}
+
+func graphRelationInChunkAny(texts []string, fromNames, toNames []string, longerNames map[string][]string) bool {
+	if len(fromNames) == 0 || len(toNames) == 0 {
+		return false
+	}
+	for _, text := range texts {
+		norm := graphNorm(text)
+		if graphAnyNameIndependent(norm, fromNames, longerNames) &&
+			graphAnyNameIndependent(norm, toNames, longerNames) {
+			return true
+		}
+	}
+	return false
+}
+
+func graphAnyNameIndependent(textNorm string, names []string, longerNames map[string][]string) bool {
+	for _, name := range names {
+		if name != "" && graphTextContainsIndependentName(textNorm, name, longerNames) {
+			return true
 		}
 	}
 	return false

@@ -193,7 +193,7 @@ func TestIssue22340_EndToEndRelationExtraction(t *testing.T) {
 		t.Fatalf("extractHypergraph edges: got %d, want 2 (bug was returning 0)", len(edges))
 	}
 
-	rows, err := buildRows(ctx, deps, cfg, nodes, edges, []string{"c1"}, "")
+	rows, err := buildRows(ctx, deps, cfg, nodes, edges, []string{"c1"}, nil, "")
 	if err != nil {
 		t.Fatalf("buildRows: %v", err)
 	}
@@ -510,7 +510,7 @@ func TestIssue22340_ConfiguredEndpointsSurviveReplacement(t *testing.T) {
 			}
 			cfg := CompileConfig{ParserConfig: map[string]any{"identifiers": map[string]any{"relation_members": map[string]any{"source": "left", "target": "right"}}}}
 			nodes := []map[string]any{{"name": "A"}, {"name": "B"}}
-			rows, err := buildRows(context.Background(), common.Deps{Embed: constEmbedder{dim: 4}}, cfg, nodes, []map[string]any{payload}, nil, "")
+			rows, err := buildRows(context.Background(), common.Deps{Embed: constEmbedder{dim: 4}}, cfg, nodes, []map[string]any{payload}, nil, nil, "")
 			if err != nil {
 				t.Fatalf("buildRows: %v", err)
 			}
@@ -558,7 +558,7 @@ func TestIssue22340_DescriptionMatchingEndpointValueNotOverwritten(t *testing.T)
 	existingPayload := map[string]any{"left": "A", "right": "B", "description": "A", "type": "linked"}
 	cfg := CompileConfig{ParserConfig: map[string]any{"identifiers": map[string]any{"relation_members": map[string]any{"source": "left", "target": "right"}}}}
 	nodes := []map[string]any{{"name": "A"}, {"name": "B"}}
-	rows, err := buildRows(context.Background(), common.Deps{Embed: constEmbedder{dim: 4}}, cfg, nodes, []map[string]any{existingPayload}, nil, "")
+	rows, err := buildRows(context.Background(), common.Deps{Embed: constEmbedder{dim: 4}}, cfg, nodes, []map[string]any{existingPayload}, nil, nil, "")
 	if err != nil {
 		t.Fatalf("buildRows: %v", err)
 	}

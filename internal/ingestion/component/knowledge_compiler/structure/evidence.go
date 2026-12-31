@@ -34,20 +34,37 @@ func EvidenceGateMode(parserConfig map[string]any) string {
 	return evidenceGateDefault
 }
 
+// EntityExpectsEvidence reports whether the template asks entity payloads for
+// evidence ("entity.output_fields" contains "evidence").
+func EntityExpectsEvidence(parserConfig map[string]any) bool {
+	return sectionExpectsEvidence(parserConfig, "entity", "EntitySpecification", "entity_specification", "entitySpecification", "entities")
+}
+
 // RelationExpectsEvidence reports whether the template asks relation payloads
 // for evidence ("relation.output_fields" contains "evidence"). Gating relations
 // unconditionally would strip the field from templates that never asked for it.
 func RelationExpectsEvidence(parserConfig map[string]any) bool {
+	return sectionExpectsEvidence(parserConfig, "relation", "RelationSpecification", "relation_specification", "relationSpecification", "relations")
+}
+
+func sectionExpectsEvidence(parserConfig map[string]any, keys ...string) bool {
 	if parserConfig == nil {
 		return false
 	}
-	relations := configSection(parserConfig, "relation", "RelationSpecification", "relation_specification", "relationSpecification")
-	if relations == nil {
+	section := configSection(parserConfig, keys...)
+	if section == nil {
 		return false
 	}
-	for _, f := range configOutputFields(relations) {
-		if s, ok := f.(string); ok && strings.EqualFold(strings.TrimSpace(s), "evidence") {
-			return true
+	for _, f := range configOutputFields(section) {
+		switch v := f.(type) {
+		case string:
+			if strings.EqualFold(strings.TrimSpace(v), "evidence") {
+				return true
+			}
+		case map[string]any:
+			if s, ok := v["name"].(string); ok && strings.EqualFold(strings.TrimSpace(s), "evidence") {
+				return true
+			}
 		}
 	}
 	return false
@@ -158,6 +175,12 @@ func ValidatePayloadEvidence(
 		mode = evidenceGateDefault
 	}
 	if len(textByID) == 0 {
+		if mode == EvidenceGateHard && len(payloads) > 0 {
+			for _, payload := range payloads {
+				delete(payload, "evidence")
+			}
+			return nil, 0, len(payloads)
+		}
 		return payloads, verified, rejected
 	}
 
@@ -165,6 +188,10 @@ func ValidatePayloadEvidence(
 	for _, payload := range payloads {
 		rawEvidence, _ := payload["evidence"].([]any)
 		if len(rawEvidence) == 0 {
+			if mode == EvidenceGateHard {
+				rejected++
+				continue
+			}
 			survivors = append(survivors, payload)
 			continue
 		}
