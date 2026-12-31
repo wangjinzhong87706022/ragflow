@@ -352,15 +352,14 @@ func headingLink(orphanType, headingType string) (string, bool) {
 	}
 	headingIsSource := orphanType == "location" && host == "reservoir"
 	if headingType == host {
-		if relType == "part_of" && !hasFloodHeadingLink(orphanType, headingType) {
-			return "associated_with", false
-		}
 		return relType, headingIsSource
 	}
 	if orphanType == "monitoring_facility" && headingType == "indicator" {
 		return "monitors", false
 	}
-	return "associated_with", false
+	// No typed rule for this pair: emitting a generic associated_with edge
+	// would bypass the ontology's predicate semantics, so attach nothing.
+	return "", false
 }
 
 func relTypeForHeadingOrphan(orphanType, headingType string, allow func(string) string) (string, bool) {
@@ -368,26 +367,14 @@ func relTypeForHeadingOrphan(orphanType, headingType string, allow func(string) 
 	if relType == "" {
 		return "", false
 	}
-	if relType == "part_of" && !hasFloodHeadingLink(orphanType, headingType) {
-		relType = allow("associated_with")
-		if relType == "" {
-			relType = allow("applies_to")
-		}
-		if relType == "" {
-			relType = "associated_with"
-		}
-		headingIsSource = false
-	}
 	allowed := allow(relType)
 	if allowed == "" {
-		allowed = allow("associated_with")
+		// No generic downgrade: a typed link rejected by the template must not
+		// resurface as an untyped associated_with edge that bypasses the
+		// ontology's predicate semantics.
+		return "", false
 	}
 	return allowed, headingIsSource
-}
-
-func hasFloodHeadingLink(orphanType, headingType string) bool {
-	_, ok := floodHeadingLinks[headingLinkKey{orphanType, headingType}]
-	return ok
 }
 
 func catalogByName(name string, catalog []headingCatalogItem) *headingCatalogItem {
@@ -407,14 +394,6 @@ func catalogPoolByType(entityType string, catalog []headingCatalogItem) []string
 		}
 	}
 	return names
-}
-
-func headingOrphanNeedsProximity(relType string) bool {
-	switch strings.ToLower(strings.TrimSpace(relType)) {
-	case "responsible_for", "requires", "acts_on":
-		return true
-	}
-	return false
 }
 
 func headingHostForms(host *headingCatalogItem) []string {
@@ -565,7 +544,11 @@ func tryHeadingOrphanEdge(norm, name string, entity map[string]any, catalog []he
 			continue
 		}
 		hostForms := headingHostForms(host)
-		if headingOrphanNeedsProximity(relType) && !headingProximityEvidence(text, name, hostForms, 160) {
+		// Every heading-composition edge must clear the proximity gate: a
+		// wide-section host whose own name sits hundreds of runes away would
+		// otherwise pull in entities that merely share the section (the
+		// applies_to fake edges found in the 2026-12-31 review).
+		if !headingProximityEvidence(text, name, hostForms, 160) {
 			continue
 		}
 		window := passageWindow(text, []string{name}, hostForms, 800)

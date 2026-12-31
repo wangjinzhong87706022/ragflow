@@ -527,6 +527,117 @@ func TestP2HeadingOrphanSkipsForbiddenPairs(t *testing.T) {
 	if relType, _ := relTypeForHeadingOrphan("person", "organization", allow); relType != "member_of" {
 		t.Fatalf("person under organization heading = %q, want member_of", relType)
 	}
+	// A typed link the template rejects must not resurface as an untyped
+	// associated_with edge.
+	strictAllow := func(relType string) string {
+		if relType == "responsible_for" {
+			return relType
+		}
+		return ""
+	}
+	if relType, _ := relTypeForHeadingOrphan("organization", "dispatch", strictAllow); relType != "" {
+		t.Fatalf("rejected typed link must be dropped, got %q", relType)
+	}
+}
+
+func TestP2HeadingOrphanRequiresProximityForAllPredicates(t *testing.T) {
+	// applies_to previously skipped the proximity gate, so a wide-section host
+	// pulled in entities that merely shared the section hundreds of runes away
+	// (the Ⅱ级应急抢险响应 -[applies_to]-> 保证水库通讯畅通 fake edges).
+	deps := common.Deps{Chat: &graphChat{}, Embed: hashEmbedder{dim: 8}, TenantID: "t1"}
+	cfg := CompileConfig{Type: TypeHypergraph, DocID: "d1", TenantID: "t1", Variant: common.VariantStructure}
+	filler := strings.Repeat("按分级负责原则做好各项防汛准备工作并逐级上报执行情况。", 8)
+	chunks := map[string]string{"c1": "## Ⅳ级应急抢险响应\n" + filler + "\n保证水库通讯畅通由电信部门负责落实。"}
+
+	stage := map[string]any{
+		"type": "response_stage", "name": "Ⅳ级应急抢险响应",
+		"description": "响应等级", "source_chunk_ids": []string{"c1"},
+	}
+	orphan := map[string]any{
+		"type": "measure", "name": "保证水库通讯畅通",
+		"description": "通讯保障措施", "source_chunk_ids": []string{"c1"},
+	}
+	prods := make([]common.Product, 0, 2)
+	for _, p := range []map[string]any{stage, orphan} {
+		prods = append(prods, common.Product{
+			Content: payloadJSON(p),
+			Vector:  []float32{1, 0},
+			Meta:    map[string]any{"kind": "entity", "name": stringOf(p["name"]), "source_chunk_ids": []string{"c1"}},
+		})
+	}
+	out, err := repairHeadingOrphanRelations(context.Background(), deps, cfg, prods, chunks)
+	if err != nil {
+		t.Fatalf("repairHeadingOrphanRelations: %v", err)
+	}
+	if len(out) != len(prods) {
+		t.Fatalf("distant host must not receive a heading edge, got %d added", len(out)-len(prods))
+	}
+
+	// The same pair within the proximity window still gets its typed edge.
+	closeChunks := map[string]string{"c1": "## Ⅳ级应急抢险响应\n保证水库通讯畅通由电信部门负责落实。"}
+	closeStage := map[string]any{
+		"type": "response_stage", "name": "Ⅳ级应急抢险响应",
+		"description": "响应等级", "source_chunk_ids": []string{"c1"},
+	}
+	closeOrphan := map[string]any{
+		"type": "measure", "name": "保证水库通讯畅通",
+		"description": "通讯保障措施", "source_chunk_ids": []string{"c1"},
+	}
+	closeProds := make([]common.Product, 0, 2)
+	for _, p := range []map[string]any{closeStage, closeOrphan} {
+		closeProds = append(closeProds, common.Product{
+			Content: payloadJSON(p),
+			Vector:  []float32{1, 0},
+			Meta:    map[string]any{"kind": "entity", "name": stringOf(p["name"]), "source_chunk_ids": []string{"c1"}},
+		})
+	}
+	out, err = repairHeadingOrphanRelations(context.Background(), deps, cfg, closeProds, closeChunks)
+	if err != nil {
+		t.Fatalf("repairHeadingOrphanRelations close: %v", err)
+	}
+	if len(out) != len(closeProds)+1 {
+		t.Fatalf("close host should still receive exactly one heading edge, got %d added", len(out)-len(closeProds))
+	}
+}
+
+func TestP2TruncateNameAtBoundary(t *testing.T) {
+	// Hard rune cuts produced "（SL252-20" and "在对应水位772."; the boundary
+	// cut stops at the last balanced closing punctuation instead.
+	got := truncateNameAtBoundary("依据《水利水电枢纽工程等级划分及洪水标准》（SL252-2017修订", 30)
+	if got != "依据《水利水电枢纽工程等级划分及洪水标准》" {
+		t.Fatalf("book-title boundary = %q", got)
+	}
+	got = truncateNameAtBoundary("2010年7月水库“洪水淤泥翻底”事件后，在对应水位772.00米", 30)
+	if got != "2010年7月水库“洪水淤泥翻底”事件后" {
+		t.Fatalf("decimal boundary = %q", got)
+	}
+	if got := truncateNameAtBoundary("短名", 30); got != "短名" {
+		t.Fatalf("short name must pass through, got %q", got)
+	}
+	if got := truncateNameAtBoundary(strings.Repeat("abcdefghijklmnopqrstuvwxyz", 3), 30); got != "" {
+		t.Fatalf("no-boundary input must be dropped, got %q", got)
+	}
+}
+
+func TestP2AlternativeJoinedPrecedesDropped(t *testing.T) {
+	// "直至低洞闸门全开或溢洪道闸门全部开启" is an either/or branch, not a
+	// sequence; the precedes edge between the two must be rejected.
+	if !alternativeJoinedEndpoints("低洞闸门全开", "溢洪道闸门全部开启",
+		"调度方式：直至低洞闸门全开或溢洪道闸门全部开启，使溢流堰敞开自由泄流。") {
+		t.Fatal("或-joined pair must be detected as alternative")
+	}
+	if alternativeJoinedEndpoints("低洞闸门全开", "溢洪道闸门全部开启",
+		"先低洞闸门全开，随后溢洪道闸门全部开启。") {
+		t.Fatal("ordered steps without 或 must be kept")
+	}
+	// 或 inside an endpoint's own name does not count as a join.
+	if alternativeJoinedEndpoints("坝肩或土坝渗漏", "溢洪道闸门全部开启",
+		"坝肩或土坝渗漏发展后，溢洪道闸门全部开启。") {
+		t.Fatal("或 inside an endpoint name must not count")
+	}
+	if alternativeJoinedEndpoints("低洞闸门全开", "溢洪道闸门全部开启", "") {
+		t.Fatal("empty citation must not reject")
+	}
 }
 
 func TestP2RelationCitationsTiedToEvidenceChunk(t *testing.T) {

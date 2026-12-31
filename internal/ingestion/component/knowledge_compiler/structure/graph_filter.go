@@ -132,6 +132,81 @@ func truncateRunes(s string, limit int) string {
 	return string(rs[:limit])
 }
 
+// truncateNameAtBoundary cuts an over-long clause name at the last punctuation
+// boundary within the limit instead of a hard rune cut, so split pieces never
+// end mid-token (e.g. "（SL252-20" or "在对应水位772."). A candidate is only
+// accepted when its brackets and quotes are balanced and the trimmed result
+// keeps at least minCleanRunes runes; otherwise it returns "" so the caller
+// can drop the piece instead of emitting a mangled name.
+func truncateNameAtBoundary(name string, limit int) string {
+	if utf8.RuneCountInString(name) <= limit {
+		return name
+	}
+	runes := []rune(name)
+	if limit <= 0 {
+		return ""
+	}
+	candidate := runes[:limit]
+	closing := map[rune]bool{
+		'》': true, '）': true, '】': true, '」': true, '』': true, '”': true,
+		'，': true, '。': true, '；': true, '、': true,
+	}
+	const minCleanRunes = 6
+	for i := len(candidate) - 1; i >= 0; i-- {
+		if !closing[candidate[i]] {
+			continue
+		}
+		seg := candidate[:i+1]
+		if !bracketsBalanced(seg) || i+1 < minCleanRunes {
+			continue
+		}
+		trimmed := strings.TrimRight(string(seg), "，。、；")
+		if utf8.RuneCountInString(trimmed) < minCleanRunes {
+			continue
+		}
+		return trimmed
+	}
+	return ""
+}
+
+// bracketsBalanced reports whether every bracket and quote opener in seg has
+// its closer later in seg.
+func bracketsBalanced(seg []rune) bool {
+	openers := map[rune]rune{'《': '》', '（': '）', '【': '】', '「': '」', '『': '』', '“': '”'}
+	var stack []rune
+	for _, r := range seg {
+		if _, isOpener := openers[r]; isOpener {
+			stack = append(stack, r)
+			continue
+		}
+		if opener, isCloser := reverseOpener(r); isCloser {
+			if len(stack) == 0 || stack[len(stack)-1] != opener {
+				return false
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	return len(stack) == 0
+}
+
+func reverseOpener(closer rune) (rune, bool) {
+	switch closer {
+	case '》':
+		return '《', true
+	case '）':
+		return '（', true
+	case '】':
+		return '【', true
+	case '」':
+		return '「', true
+	case '』':
+		return '『', true
+	case '”':
+		return '“', true
+	}
+	return 0, false
+}
+
 func isASCIIDigit(r rune) bool { return r >= '0' && r <= '9' }
 
 func isHeadingNumeral(r rune) bool {
@@ -274,6 +349,34 @@ func splitSentences(text string) []string {
 		parts = append(parts, b.String())
 	}
 	return parts
+}
+
+// alternativeJoinedEndpoints reports whether a precedes edge merely joins two
+// alternatives with 或 in the cited text ("直至低洞闸门全开或溢洪道闸门全部开启")
+// — an either/or branch, not an ordered step — and must not be kept as a
+// sequence claim. Only the text strictly between the two endpoint mentions is
+// inspected, so an 或 inside either endpoint's own name does not count.
+func alternativeJoinedEndpoints(from, to, cited string) bool {
+	text := normMention(cited)
+	if text == "" {
+		return false
+	}
+	fromNorm, toNorm := normMention(from), normMention(to)
+	if fromNorm == "" || toNorm == "" {
+		return false
+	}
+	fromIdx := strings.Index(text, fromNorm)
+	toIdx := strings.Index(text, toNorm)
+	if fromIdx < 0 || toIdx < 0 {
+		return false
+	}
+	var between string
+	if fromIdx < toIdx {
+		between = text[fromIdx+len(fromNorm) : toIdx]
+	} else {
+		between = text[toIdx+len(toNorm) : fromIdx]
+	}
+	return strings.Contains(between, "或")
 }
 
 func evidenceSentences(text, left, right string, limit int) []string {
@@ -1217,7 +1320,13 @@ func splitSemicolonConstraints(item map[string]any, citedTextValue, nameField st
 			} else if m := seepClauseRe.FindString(chunk); m != "" && strings.Contains(chunk, "下游坡") {
 				newName = strings.TrimSpace(m)
 			} else {
-				newName = truncateRunes(chunk, 30)
+				// A clause none of the extraction regexes recognize must not
+				// surface as a hard-cut 30-rune fragment ("（SL252-20",
+				// "在对应水位772."); cut at a punctuation boundary or drop it.
+				newName = truncateNameAtBoundary(chunk, 30)
+				if newName == "" {
+					continue
+				}
 			}
 		}
 		norm := normMention(newName)
@@ -1538,6 +1647,19 @@ func filterGraphCandidates(items, relations []map[string]any, parserConfig map[s
 		}
 		if len(cited) == 0 {
 			continue
+		}
+		if mappedType == "precedes" {
+			// An 或-joined pair in the cited text is an either/or branch, not
+			// an ordered step ("直至低洞闸门全开或溢洪道闸门全部开启"); keeping
+			// it as precedes asserts a false sequence.
+			var citedAll strings.Builder
+			for _, chunkID := range cited {
+				citedAll.WriteString(chunkTexts[chunkID])
+				citedAll.WriteString("\n")
+			}
+			if alternativeJoinedEndpoints(sourceName, targetName, citedAll.String()) {
+				continue
+			}
 		}
 		coOccur := false
 		for _, chunkID := range cited {
