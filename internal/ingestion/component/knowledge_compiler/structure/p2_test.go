@@ -42,7 +42,7 @@ func TestP2AlignmentCanonicalAndVerdict(t *testing.T) {
 	}
 
 	payload := map[string]any{"type": "organization", "name": "枢纽管理站", "description": "原文出处"}
-	canonicalizeEntityPayload(payload, "")
+	canonicalizeEntityPayload(payload, "", "")
 	if payload["name"] != "桃曲坡水库枢纽管理站" {
 		t.Errorf("canonicalizeEntityPayload name = %v", payload["name"])
 	}
@@ -307,7 +307,7 @@ func TestP2CanonicalizeKeepsUngroundedSurfaceForm(t *testing.T) {
 		"description": "主汛期定为7、8、9月份，限制水位786.80m",
 	}
 	cited := "主汛期定为7、8、9月份，限制水位786.80m;次汛期定为6、10月份，限制水位788.00m"
-	canonicalizeEntityPayload(payload, cited)
+	canonicalizeEntityPayload(payload, cited, "")
 	if payload["name"] != "主汛期" {
 		t.Fatalf("ungrounded canonical rename must not happen, name = %v", payload["name"])
 	}
@@ -323,7 +323,7 @@ func TestP2ExplicitAlignmentCanonicalRequiresGrounding(t *testing.T) {
 		"type": "organization", "name": "桃曲坡水库灌溉中心",
 		"description": "中心机关",
 	}
-	canonicalizeEntityPayload(payload, "桃曲坡水库灌溉中心负责防汛。")
+	canonicalizeEntityPayload(payload, "桃曲坡水库灌溉中心负责防汛。", "")
 	if payload["name"] != "桃曲坡水库灌溉中心" {
 		t.Fatalf("ungrounded canonical must not rename, name = %v", payload["name"])
 	}
@@ -335,7 +335,7 @@ func TestP2ExplicitAlignmentCanonicalRequiresGrounding(t *testing.T) {
 		"type": "organization", "name": "枢纽站",
 		"description": "管理机构",
 	}
-	canonicalizeEntityPayload(payload, "枢纽站负责日常巡查。")
+	canonicalizeEntityPayload(payload, "枢纽站负责日常巡查。", "")
 	if payload["name"] != "枢纽站" {
 		t.Fatalf("ungrounded 枢纽站 canonical = %v, want 枢纽站", payload["name"])
 	}
@@ -347,7 +347,7 @@ func TestP2ExplicitAlignmentCanonicalRequiresGrounding(t *testing.T) {
 		"aliases":     []string{"陕西省桃曲坡水库灌溉中心"},
 		"description": "灌溉中心",
 	}
-	canonicalizeEntityPayload(payload, "中心负责防汛。")
+	canonicalizeEntityPayload(payload, "中心负责防汛。", "")
 	if payload["name"] != "中心" {
 		t.Fatalf("ungrounded alias-driven canonical = %v, want 中心", payload["name"])
 	}
@@ -358,7 +358,7 @@ func TestP2ExplicitAlignmentCanonicalRequiresGrounding(t *testing.T) {
 		"type": "organization", "name": "枢纽站",
 		"description": "管理机构",
 	}
-	canonicalizeEntityPayload(payload, "桃曲坡水库枢纽管理站负责日常巡查，原枢纽站已并入。")
+	canonicalizeEntityPayload(payload, "桃曲坡水库枢纽管理站负责日常巡查，原枢纽站已并入。", "")
 	if payload["name"] != "桃曲坡水库枢纽管理站" {
 		t.Fatalf("grounded canonical name = %v, want 桃曲坡水库枢纽管理站", payload["name"])
 	}
@@ -369,6 +369,49 @@ func TestP2ExplicitAlignmentCanonicalRequiresGrounding(t *testing.T) {
 	// 桃曲坡水库管理站 is an explicit form of the hub station row.
 	if got := resolveAlignmentCanonical("organization", "桃曲坡水库管理站", ""); got != "桃曲坡水库枢纽管理站" {
 		t.Fatalf("桃曲坡水库管理站 canonical = %q, want 桃曲坡水库枢纽管理站", got)
+	}
+}
+
+func TestP2CanonicalizeRegisteredFormFallsBackToDocumentGrounding(t *testing.T) {
+	// A roster chunk truncated the surname, so the cited chunk only carries the
+	// registered form 绥鹏 while the full canonical 叶绥鹏 exists elsewhere in
+	// the same document. The name itself matches an explicit alignment row, so
+	// document-level grounding is enough to rename.
+	payload := map[string]any{
+		"type": "person", "name": "绥鹏",
+		"description": "第一支队队长", "source_chunk_ids": []string{"roster"},
+	}
+	cited := "队长：绥鹏，负责第一支队。"
+	docText := cited + "\n叶绥鹏作为枢纽管理站站长列席会商。"
+	canonicalizeEntityPayload(payload, cited, docText)
+	if payload["name"] != "叶绥鹏" {
+		t.Fatalf("document-grounded registered form should rename, name = %v", payload["name"])
+	}
+	if !containsString(payloadAliases(payload), "绥鹏") {
+		t.Fatalf("old surface form must be kept as alias: %v", payload["aliases"])
+	}
+
+	// When the canonical appears nowhere in the document the rename must not
+	// happen — a fabricated canonical cannot be introduced through this path.
+	payload = map[string]any{
+		"type": "person", "name": "绥鹏",
+		"description": "第一支队队长", "source_chunk_ids": []string{"roster"},
+	}
+	canonicalizeEntityPayload(payload, cited, "本段只有名单，没有完整姓名。")
+	if payload["name"] != "绥鹏" {
+		t.Fatalf("canonical absent from the document must not rename, name = %v", payload["name"])
+	}
+
+	// A row matched only through an alias keeps the strict cited-chunk rule:
+	// document-level grounding alone is not enough to rename. 「中心」 is not a
+	// registered form, so the row is matched through the alias only.
+	payload = map[string]any{
+		"type": "organization", "name": "中心",
+		"aliases": []string{"陕西省桃曲坡水库灌溉中心"},
+	}
+	canonicalizeEntityPayload(payload, "中心负责防汛。", "陕西省桃曲坡水库灌溉中心负责防汛。")
+	if payload["name"] != "中心" {
+		t.Fatalf("alias-matched row must keep the strict cited rule, name = %v", payload["name"])
 	}
 }
 

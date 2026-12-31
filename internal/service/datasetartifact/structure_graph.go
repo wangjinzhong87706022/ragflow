@@ -187,7 +187,57 @@ func projectEntity(row map[string]interface{}) StructureGraphNode {
 	if mc, ok := graphMentionCount(row); ok {
 		node["mention_count"] = mc
 	}
+	if ev := graphEvidenceEntries(payload); ev != nil {
+		node["evidence"] = ev
+	}
 	return node
+}
+
+// graphEvidenceEntries projects the stored evidence quotes so consumers can
+// verify a node or edge against its source text without reading ES rows
+// directly. The key is omitted when no evidence entry survived the compile
+// gate, keeping list responses unchanged for evidence-free graphs.
+func graphEvidenceEntries(payload map[string]interface{}) []interface{} {
+	if payload == nil {
+		return nil
+	}
+	raw, ok := payload["evidence"].([]interface{})
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	out := make([]interface{}, 0, len(raw))
+	for _, entryAny := range raw {
+		entry, ok := entryAny.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		quote, _ := entry["quote"].(string)
+		chunkID, _ := entry["chunk_id"].(string)
+		if strings.TrimSpace(quote) == "" && strings.TrimSpace(chunkID) == "" {
+			continue
+		}
+		projected := map[string]interface{}{
+			"quote":    quote,
+			"chunk_id": chunkID,
+		}
+		switch v := entry["start"].(type) {
+		case float64:
+			projected["start"] = v
+		case int:
+			projected["start"] = v
+		}
+		switch v := entry["end"].(type) {
+		case float64:
+			projected["end"] = v
+		case int:
+			projected["end"] = v
+		}
+		out = append(out, projected)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func graphPayloadStringSlice(payload map[string]interface{}, key string) []string {
@@ -276,8 +326,8 @@ func graphMentionCount(row map[string]interface{}) (int, bool) {
 
 // projectRelation mirrors _struct_graph_relation + project_relation.
 // It projects the stored evidence fields (description, source_chunk_ids,
-// confidence) so callers do not have to read ES rows directly to recover the
-// relation evidence chain.
+// confidence, evidence quotes) so callers do not have to read ES rows directly
+// to recover the relation evidence chain.
 func projectRelation(row map[string]interface{}) StructureGraphRelation {
 	payload := graphLoadPayload(row)
 	src, tgt := "", ""
@@ -320,7 +370,7 @@ func projectRelation(row map[string]interface{}) StructureGraphRelation {
 			desc = strings.TrimSpace(v)
 		}
 	}
-	return StructureGraphRelation{
+	relation := StructureGraphRelation{
 		"from":             src,
 		"to":               tgt,
 		"type":             typ,
@@ -330,6 +380,10 @@ func projectRelation(row map[string]interface{}) StructureGraphRelation {
 		"confidence":       graphRowConfidence(row, payload),
 		"update_time":      graphUpdateTime(payload, row),
 	}
+	if ev := graphEvidenceEntries(payload); ev != nil {
+		relation["evidence"] = ev
+	}
+	return relation
 }
 
 func graphUpdateTime(payload, row map[string]interface{}) string {

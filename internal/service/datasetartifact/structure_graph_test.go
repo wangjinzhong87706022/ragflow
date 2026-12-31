@@ -109,6 +109,73 @@ func TestProjectRelation_FallsBackToKwdColumns(t *testing.T) {
 	}
 }
 
+// TestProjectEntity_ExposesEvidenceQuotes verifies the stored evidence quotes
+// survive the read-side projection, so consumers can verify a node against its
+// source text without reading ES rows directly.
+func TestProjectEntity_ExposesEvidenceQuotes(t *testing.T) {
+	row := map[string]interface{}{
+		"content_with_weight": `{"name":"溢洪道","type":"engineering_object","description":"开敞式侧槽溢洪道",` +
+			`"evidence":[{"quote":"溢洪道位于大坝右侧","chunk_id":"c1","start":0,"end":9}]}`,
+	}
+	n := projectEntity(row)
+	if n == nil {
+		t.Fatal("projectEntity returned nil")
+	}
+	ev, ok := n["evidence"].([]interface{})
+	if !ok || len(ev) != 1 {
+		t.Fatalf("evidence = %v, want one entry", n["evidence"])
+	}
+	entry, _ := ev[0].(map[string]interface{})
+	if entry["quote"] != "溢洪道位于大坝右侧" || entry["chunk_id"] != "c1" {
+		t.Errorf("evidence entry = %v, want quote/chunk_id preserved", entry)
+	}
+	if start, _ := entry["start"].(float64); start != 0 {
+		t.Errorf("start = %v, want 0", entry["start"])
+	}
+	if end, _ := entry["end"].(float64); end != 9 {
+		t.Errorf("end = %v, want 9", entry["end"])
+	}
+
+	// A payload without evidence must not carry the key at all, keeping list
+	// responses identical for evidence-free graphs.
+	plain := projectEntity(map[string]interface{}{
+		"content_with_weight": `{"name":"溢洪道","type":"engineering_object","description":"d"}`,
+	})
+	if _, exists := plain["evidence"]; exists {
+		t.Errorf("evidence key must be omitted when the payload has no evidence: %v", plain)
+	}
+
+	// Empty or malformed evidence entries are dropped instead of projected.
+	broken := projectEntity(map[string]interface{}{
+		"content_with_weight": `{"name":"溢洪道","type":"engineering_object","description":"d",` +
+			`"evidence":[{"quote":"","chunk_id":""},42]}`,
+	})
+	if _, exists := broken["evidence"]; exists {
+		t.Errorf("empty evidence entries must not surface the key: %v", broken["evidence"])
+	}
+}
+
+// TestProjectRelation_ExposesEvidenceQuotes verifies the same projection on the
+// relation side of the evidence chain.
+func TestProjectRelation_ExposesEvidenceQuotes(t *testing.T) {
+	row := map[string]interface{}{
+		"content_with_weight": `{"from":"溃坝","to":"桃曲坡水库","type":"threatens","description":"d",` +
+			`"evidence":[{"quote":"溃坝洪水威胁大坝安全","chunk_id":"c2","start":12,"end":22}]}`,
+	}
+	r := projectRelation(row)
+	if r == nil {
+		t.Fatal("projectRelation returned nil")
+	}
+	ev, ok := r["evidence"].([]interface{})
+	if !ok || len(ev) != 1 {
+		t.Fatalf("relation evidence = %v, want one entry", r["evidence"])
+	}
+	entry, _ := ev[0].(map[string]interface{})
+	if entry["quote"] != "溃坝洪水威胁大坝安全" || entry["chunk_id"] != "c2" {
+		t.Errorf("relation evidence entry = %v, want quote/chunk_id preserved", entry)
+	}
+}
+
 // TestDedupEntities_OrderPreserving verifies dedup by lowercased name.
 func TestDedupEntities_OrderPreserving(t *testing.T) {
 	in := []StructureGraphNode{

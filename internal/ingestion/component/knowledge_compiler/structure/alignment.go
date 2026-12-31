@@ -392,8 +392,15 @@ func resolveAlignmentCanonical(entityType, name, description string) string {
 // canonicalizeEntityPayload rewrites an entity to its alignment canonical name.
 // cited is the text of the entity's cited chunks; when non-empty the canonical
 // name (and any alignment-row form) must appear in that text, otherwise the
-// surface form is kept so the row stays grounded.
-func canonicalizeEntityPayload(payload map[string]any, cited string) (map[string]any, map[string]string) {
+// surface form is kept so the row stays grounded. docText is the joined text of
+// every chunk in the document ("" disables the fallback). It lets a name that
+// is itself a registered alignment form rename even when its cited chunk is
+// damaged — e.g. a roster whose name characters the parser truncated — as long
+// as the full canonical form appears somewhere else in the same document. A
+// canonical that appears nowhere in the document can never be introduced here,
+// so a fabricated name stays blocked, and rows matched only through an alias
+// keep the strict cited-chunk requirement.
+func canonicalizeEntityPayload(payload map[string]any, cited, docText string) (map[string]any, map[string]string) {
 	aliasesOut := map[string]string{}
 	if payload == nil {
 		return payload, aliasesOut
@@ -405,6 +412,7 @@ func canonicalizeEntityPayload(payload map[string]any, cited string) (map[string
 	}
 	description := stringOf(payload["description"])
 	row := alignmentRowFor(entityType, name)
+	rowMatchedByName := row != nil
 	if row == nil {
 		// The model may have emitted a surface form as an alias alongside a
 		// short/truncated name (e.g. name "中心" + alias "陕西省…"). An explicit
@@ -427,7 +435,15 @@ func canonicalizeEntityPayload(payload map[string]any, cited string) (map[string
 	}
 	// Even explicit alignment rows only rename to a canonical name that is
 	// grounded in the cited chunk; otherwise the grounded surface form stays.
-	if canonical != name && (cited == "" || mentionGroundedInText(canonical, cited)) {
+	grounded := cited == "" || mentionGroundedInText(canonical, cited)
+	if !grounded && rowMatchedByName && docText != "" {
+		// The name itself is a registered alignment form, so it is a governed
+		// surface form rather than a model fabrication. When the cited chunk
+		// lost characters to the parser, document-level grounding of the
+		// canonical is enough to rename.
+		grounded = mentionGroundedInText(canonical, docText)
+	}
+	if canonical != name && grounded {
 		oldName := name
 		payload["name"] = canonical
 		if cited == "" || mentionGroundedInText(oldName, cited) {
@@ -860,7 +876,7 @@ func collapseAlignedEntities(entities []map[string]any, chunkTexts map[string]st
 					single["name"] = v
 				}
 			}
-			canonicalizeEntityPayload(single, citedText(single, chunkTexts))
+			canonicalizeEntityPayload(single, citedText(single, chunkTexts), batchText)
 			if nameField != "name" {
 				single[nameField] = single["name"]
 			}
@@ -922,7 +938,7 @@ func collapseAlignedEntities(entities []map[string]any, chunkTexts map[string]st
 				appendAliasPayload(base, aliasText)
 			}
 		}
-		canonicalizeEntityPayload(base, cited)
+		canonicalizeEntityPayload(base, cited, batchText)
 		if nameField != "name" {
 			base[nameField] = base["name"]
 		}
@@ -995,6 +1011,7 @@ func groundedPreferredName(preferred string, names []string, cited string) strin
 // value counts duplicate mentions folded into an existing bucket (untyped or
 // unnamed drops are not counted).
 func dedupeEntitiesExact(entities []map[string]any, nameField string, chunkTexts map[string]string) ([]map[string]any, int) {
+	docText := docGroundingText(chunkTexts)
 	type bucketKey struct {
 		entityType string
 		bucketID   string
@@ -1010,10 +1027,11 @@ func dedupeEntitiesExact(entities []map[string]any, nameField string, chunkTexts
 		entityType := strings.ToLower(strings.TrimSpace(stringOf(item["type"])))
 		itemCited := citedText(item, chunkTexts)
 		if nameField == "name" {
-			canonicalizeEntityPayload(item, itemCited)
+			canonicalizeEntityPayload(item, itemCited, docText)
 		} else {
 			name := strings.TrimSpace(stringOf(item[nameField]))
 			row := alignmentRowFor(entityType, name)
+			rowMatchedByName := row != nil
 			if row == nil {
 				for _, alias := range rawAliases(item["aliases"]) {
 					if matched := alignmentRowFor(entityType, alias); matched != nil {
@@ -1028,7 +1046,14 @@ func dedupeEntitiesExact(entities []map[string]any, nameField string, chunkTexts
 			} else {
 				canonical = resolveAlignmentCanonical(entityType, name, stringOf(item["description"]))
 			}
-			if canonical != "" && canonical != name && (itemCited == "" || mentionGroundedInText(canonical, itemCited)) {
+			grounded := itemCited == "" || mentionGroundedInText(canonical, itemCited)
+			if !grounded && rowMatchedByName && docText != "" {
+				// Same registered-form fallback as canonicalizeEntityPayload: a
+				// name that is itself an explicit alignment form may rename on
+				// document-level grounding when its cited chunk is damaged.
+				grounded = mentionGroundedInText(canonical, docText)
+			}
+			if canonical != "" && canonical != name && grounded {
 				appendAliasPayload(item, name)
 				item[nameField] = canonical
 				item["name"] = canonical
@@ -1075,7 +1100,7 @@ func dedupeEntitiesExact(entities []map[string]any, nameField string, chunkTexts
 	for _, key := range order {
 		host := buckets[key]
 		if nameField == "name" {
-			canonicalizeEntityPayload(host, citedText(host, chunkTexts))
+			canonicalizeEntityPayload(host, citedText(host, chunkTexts), docText)
 		}
 		result = append(result, host)
 	}
@@ -1098,6 +1123,13 @@ func sortedChunkTexts(chunkTexts map[string]string) []string {
 		}
 	}
 	return out
+}
+
+// docGroundingText joins every non-empty chunk text into one haystack for
+// document-level grounding checks, so a name grounded anywhere in the document
+// can be recognized even when the entity's own cited chunk is damaged.
+func docGroundingText(chunkTexts map[string]string) string {
+	return strings.Join(sortedChunkTexts(chunkTexts), "\n")
 }
 
 // mentionInText mirrors _struct_mention_in_text: normalized containment for
