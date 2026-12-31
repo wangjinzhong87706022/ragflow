@@ -86,26 +86,18 @@ func alignmentRowCovered(row alignmentRow, existing []alignmentAnchorExisting) b
 	return false
 }
 
-func findAlignmentAnchorTargets(existing []alignmentAnchorExisting, row alignmentRow) []alignmentAnchorExisting {
+func findAlignmentAnchorTargets(existing []alignmentAnchorExisting, row alignmentRow, prodCount int) []alignmentAnchorExisting {
 	rowKey := row.entityType + ":" + row.key
 	var targets []alignmentAnchorExisting
 	for _, item := range existing {
+		if item.prodIndex < 0 || item.prodIndex >= prodCount {
+			continue
+		}
 		if item.entityType == row.entityType && item.key == rowKey {
 			targets = append(targets, item)
 		}
 	}
 	return targets
-}
-
-func anchorDescriptionHasRequired(desc string, required []string) bool {
-	normDesc := normMention(desc)
-	for _, token := range required {
-		normToken := normMention(token)
-		if normToken != "" && !strings.Contains(normDesc, normToken) {
-			return false
-		}
-	}
-	return true
 }
 
 func anchorReplacementPayload(row alignmentRow, targets []alignmentAnchorExisting, prods []common.Product, chunkIDs, matchedAliases []string, snippet string, chunkTexts map[string]string) (map[string]any, map[string]string) {
@@ -152,9 +144,13 @@ func anchorReplacementPayload(row alignmentRow, targets []alignmentAnchorExistin
 		}
 		citedText = strings.Join(parts, "\n")
 	}
-	desc := strings.TrimSpace(stringOf(base["description"]))
-	if desc == "" || !anchorDescriptionHasRequired(desc, row.require) {
-		desc = snippet
+	// Special rows synthesize a canonical name from match_any/require tokens,
+	// so the grounded snippet is authoritative; a long model description that
+	// happens to contain the required number would mix unrelated sentences into
+	// the canonical entity.
+	desc := strings.TrimSpace(snippet)
+	if desc == "" {
+		desc = strings.TrimSpace(stringOf(base["description"]))
 	}
 	aliases := make([]string, 0)
 	addAlias := func(alias string) {
@@ -187,9 +183,13 @@ func anchorReplacementPayload(row alignmentRow, targets []alignmentAnchorExistin
 	renames := map[string]string{}
 	for _, old := range oldNames {
 		old = strings.TrimSpace(old)
-		if old != "" && normMention(old) != normMention(row.canonical) {
-			renames[old] = row.canonical
+		if old == "" || normMention(old) == normMention(row.canonical) {
+			continue
 		}
+		if citedText != "" && !mentionInText(old, citedText) {
+			continue
+		}
+		renames[old] = row.canonical
 	}
 	return base, renames
 }
@@ -437,7 +437,7 @@ func anchorAlignmentEntities(ctx context.Context, deps common.Deps, cfg CompileC
 		}
 		special := len(row.matchAny) > 0 || len(row.require) > 0
 		if special {
-			if targets := findAlignmentAnchorTargets(existing, row); len(targets) > 0 {
+			if targets := findAlignmentAnchorTargets(existing, row, len(prods)); len(targets) > 0 {
 				payload, repl := anchorReplacementPayload(row, targets, prods, chunkIDs, aliases, snippet, chunkTexts)
 				for _, target := range targets {
 					replaced[target.prodIndex] = true
@@ -452,6 +452,7 @@ func anchorAlignmentEntities(ctx context.Context, deps common.Deps, cfg CompileC
 					}
 				}
 				existing = append(existing, alignmentAnchorExisting{
+					prodIndex:  -1,
 					entityType: row.entityType,
 					key:        row.entityType + ":" + row.key,
 					names:      append([]string{row.canonical}, aliases...),
@@ -473,6 +474,7 @@ func anchorAlignmentEntities(ctx context.Context, deps common.Deps, cfg CompileC
 			}
 		}
 		existing = append(existing, alignmentAnchorExisting{
+			prodIndex:  -1,
 			entityType: row.entityType,
 			key:        row.entityType + ":" + row.key,
 			names:      append([]string{row.canonical}, aliases...),

@@ -660,7 +660,7 @@ func TestP1AlignmentAnchorReplacesSpecialSurfaceEntityAndRewritesRelation(t *tes
 		"c1": "主汛期为7、8、9月份,汛限水位786.8米；次汛期为6、10月份，汛限水位788.0米。",
 	}
 	surface := common.Product{
-		Content: payloadJSON(map[string]any{"type": "constraint", "name": "主汛期", "description": "主汛期"}),
+		Content: payloadJSON(map[string]any{"type": "constraint", "name": "主汛期", "description": "工程监测以人工和自动化相结合，汛限水位786.8米"}),
 		Meta:    map[string]any{"kind": "entity", "name": "主汛期", "entity_type": "constraint", "source_chunk_ids": []string{"c1"}},
 	}
 	relation := common.Product{
@@ -694,8 +694,55 @@ func TestP1AlignmentAnchorReplacesSpecialSurfaceEntityAndRewritesRelation(t *tes
 	if !containsString(rawAliases(canonical["aliases"]), "主汛期") {
 		t.Fatalf("canonical entity lost grounded alias: %v", canonical["aliases"])
 	}
-	if desc := stringOf(canonical["description"]); !strings.Contains(desc, "786.8") {
-		t.Fatalf("canonical description should use grounded snippet: %q", desc)
+	if desc := stringOf(canonical["description"]); !strings.Contains(desc, "786.8") || strings.Contains(desc, "工程监测") {
+		t.Fatalf("canonical description should use the grounded flood-limit snippet: %q", desc)
+	}
+}
+
+func TestP1AlignmentAnchorSkipsSyntheticAndUngroundedRenameTargets(t *testing.T) {
+	chunks := map[string]string{
+		"c1": "主汛期为7、8、9月份,汛限水位786.8米。",
+	}
+	row := alignmentRow{entityType: "constraint", key: "汛限:主", canonical: "主汛期汛限水位", forms: []string{"主汛期汛限水位"}, matchAny: []string{"主汛期"}, require: []string{"786.8"}}
+	synthetic := alignmentAnchorExisting{prodIndex: -1, entityType: row.entityType, key: row.entityType + ":" + row.key}
+	if targets := findAlignmentAnchorTargets([]alignmentAnchorExisting{synthetic}, row, 0); len(targets) != 0 {
+		t.Fatalf("synthetic anchor entry must never be treated as a product target: %+v", targets)
+	}
+	surface := common.Product{
+		Content: payloadJSON(map[string]any{"type": "constraint", "name": "主汛期", "aliases": []string{"不存在别名"}, "description": "主汛期"}),
+		Meta:    map[string]any{"kind": "entity", "name": "主汛期", "entity_type": "constraint", "source_chunk_ids": []string{"c1"}},
+	}
+	groundedRel := common.Product{
+		Content: payloadJSON(map[string]any{"from": "主汛期", "to": "加强巡查", "type": "constrains", "description": "主汛期应加强巡查"}),
+		Meta:    map[string]any{"kind": "relation", "from": "主汛期", "to": "加强巡查", "relation_type": "constrains"},
+	}
+	ungroundedRel := common.Product{
+		Content: payloadJSON(map[string]any{"from": "不存在别名", "to": "加强巡查", "type": "constrains", "description": "不存在别名应加强巡查"}),
+		Meta:    map[string]any{"kind": "relation", "from": "不存在别名", "to": "加强巡查", "relation_type": "constrains"},
+	}
+	cfg := CompileConfig{Type: TypeHypergraph, DocID: "d1", TenantID: "t1", Variant: common.VariantStructure,
+		ParserConfig: map[string]any{"global_rules": "Follow reservoir_alignment.yaml rules"}}
+	out, err := anchorAlignmentEntities(context.Background(), common.Deps{Embed: hashEmbedder{dim: 8}}, cfg,
+		[]common.Product{surface, groundedRel, ungroundedRel}, chunks)
+	if err != nil {
+		t.Fatalf("anchorAlignmentEntities: %v", err)
+	}
+	rewrittenGrounded := 0
+	for _, prod := range out {
+		if common.MetaString(prod.Meta, "kind") != "relation" {
+			continue
+		}
+		payload := parsePayload(prod.Content)
+		switch stringOf(payload["from"]) {
+		case "主汛期汛限水位":
+			rewrittenGrounded++
+		case "不存在别名":
+		default:
+			t.Fatalf("unexpected relation endpoint: %+v", payload)
+		}
+	}
+	if rewrittenGrounded != 1 {
+		t.Fatalf("grounded relation endpoint rewrite count = %d, want 1", rewrittenGrounded)
 	}
 }
 
